@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as plugin from '../src/index.js'
 import { toolPrompts } from '../src/tool-prompts.js'
+import { mountSessionServices } from './dsh-runtime.js'
 
 const identity = 'You are an AI agent powered by DeepSeek Harness.'
 const persona = 'You are a coding agent powered by the {{model}} model.'
@@ -81,6 +82,22 @@ test('translates only exact built-in sections from the downstream presentation',
   assert.equal(fixture.sections[1].text, persona)
 })
 
+test('delegation matches only the built-in variants with a positive safe concurrency limit', async () => {
+  const { listener } = intercept({ routes: { google: { localizePrompt: true } } })
+  const translate = async section => (await listener(null, selection('google'), () => ({ sections: [section] }))).sections[0]
+  const name = 'tool:subagent'
+  for (const [source, target] of toolPrompts[name]) {
+    const text = source.replace('{limit}', '17')
+    const translated = await translate({ name, text })
+    assert.equal(translated.text, target.replace('{limit}', '17'))
+    assert.match(translated.text, /并发总数上限为 17。/u)
+    for (const section of [
+      { name, text, retire: true }, { name: 'tool:subagent_fork', text }, { name, text: `${text} ` },
+      ...['0', '-1', '02', '1.5', '9007199254740992', '{limit}'].map(limit => ({ name, text: source.replace('{limit}', limit) })),
+    ]) assert.strictEqual(await translate(section), section)
+  }
+})
+
 test('validates route config schema and keeps fields editable by DSH Settings', () => {
   assert.throws(() => plugin.Config({ routes: { google: { localizePrompt: 'yes' } } }))
   assert.throws(() => plugin.Config({ routes: { google: { nativeHistory: 1 } } }))
@@ -119,14 +136,16 @@ test('installed DSH: mount from bundle patch, render, update per-provider routes
   assert.equal(row.name, 'dsh-gemini-native')
   const module = await import(row.name) // Resolve via the package's own exports.
   const ctx = new Context()
-  const system = ctx.plugin(SystemPrompt, { personaPrefix: persona })
-  t.after(() => system.dispose())
-  await system
+  const fibers = []
+  t.after(async () => { for (const fiber of fibers.reverse()) await fiber.dispose() })
+  await mountSessionServices(ctx, fibers)
+  fibers.push(await ctx.plugin(SystemPrompt, { personaPrefix: persona }))
+  fibers.push(await ctx.plugin(await load('@deepseek-ai/dsh-deliverable-file-references')))
   ctx.systemPrompt.variable('model', context => context.modelSelection?.model)
   ctx.systemPrompt.tools(() => ({ schemas: [{ name: 'read', description: 'Original tool', parameters: {} }] }))
   ctx.systemPrompt.context({ name: 'approval', order: 100, text: 'Original context' })
   const mounted = ctx.plugin(module, row.config)
-  t.after(() => mounted.dispose())
+  fibers.push(mounted)
   await mounted
 
   // UI status is on by default, while prompt localization remains opt-in.
@@ -147,7 +166,7 @@ test('installed DSH: mount from bundle patch, render, update per-provider routes
     },
   })
   const settings = ctx.plugin(SettingsForms)
-  t.after(() => settings.dispose())
+  fibers.push(settings)
   await settings
   const [form] = ctx.settings.describe()
   assert.equal(form.ns, row.id)
@@ -167,6 +186,7 @@ test('installed DSH: mount from bundle patch, render, update per-provider routes
 
   const localized = await ctx.systemPrompt.assemble(selection('gemini-relay', 'gemini-4-argon'))
   assert.match(renderPrompt(localized), /你是由 gemini-4-argon 模型驱动的编程智能体。/u)
+  assert.match(renderPrompt(localized), /链接目标应是文件的绝对路径/u)
   assert.equal(localized.tools[0].description, 'Original tool')
   assert.equal(localized.contexts[0].text, 'Original context')
   assert.match(renderPrompt(await ctx.systemPrompt.assemble(selection('other-provider', 'gemini-4-argon'))), /^You are/u)

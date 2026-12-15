@@ -14,7 +14,7 @@ import {
 } from '../src/generate-content.js'
 import { searchActivityPath } from '../src/google-search-activity.js'
 import { nativeSearchProjection } from '../src/native-search-projection.js'
-import { xhighPath } from '../src/xhigh.js'
+import { mountSessionServices } from './dsh-runtime.js'
 
 const installed = process.env.DSH_INSTALL_DIR
 const model = 'gemini-4-hydrogen'
@@ -68,10 +68,7 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
     const { AgentLoop } = await load('dsh-agent-loop')
     const { ToolsService } = await load('dsh-tools')
     const { SystemPrompt } = await load('dsh-system-prompt')
-    const { SessionStore } = await load('dsh-session')
-    const { SessionProjectionRegistry } = await load('dsh-session-projection')
-    const persistence = await load('dsh-session-persistence-jsonl')
-    const executor = await load('dsh-tool-executor-native')
+    const nativeRegistry = await load('dsh-tool-registry-native')
 
     const root = await mkdtemp(join(tmpdir(), 'dsh-native-pi-ai-'))
     const requests = []
@@ -116,19 +113,16 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
       const privacy = {}
       ctx.provide('sessionLogDeepSeek', { registerExclusion(predicate) { privacy.exclude = predicate } })
       ctx.provide('credentials', { async resolve(ref) { return { value: `mock-${ref}` } }, async readRecord() {} })
-      for (const mod of [SessionStore, SessionProjectionRegistry]) {
-        const fiber = ctx.plugin(mod); fibers.push(fiber); await fiber
-      }
-      const persist = ctx.plugin(persistence, { root, compression: 'none' }); fibers.push(persist); await persist
+      await mountSessionServices(ctx, fibers, root)
       await ctx.loader.create({ id: 'llm', name: llmURL })
       await ctx.loader.create({ id: 'llm-pi-ai', name: 'cordis:pi', config: { providers: {
         native: {
           api: 'google-generative-ai', baseURL: 'https://native.test/v1beta', apiKeyEnv: 'NATIVE_KEY',
           headers: { 'x-custom-relay': 'kept-by-pi-ai' },
-          models: [{ id: model, reasoningEfforts: { off: null, high: 'high' } }],
+          models: [{ id: model, reasoningEfforts: { low: 'low', high: 'high', xhigh: 'xhigh' } }],
         },
       } } })
-      for (const mod of [AgentRegistry, ToolsService, SystemPrompt, executor, AgentLoop]) {
+      for (const mod of [AgentRegistry, SystemPrompt, ToolsService, nativeRegistry, AgentLoop]) {
         const fiber = ctx.plugin(mod); fibers.push(fiber); await fiber
       }
       if (pluginConfig) {
@@ -149,13 +143,14 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
       output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
       execute() { calls++; return 'done' },
     })
+    const agent = await ctx.agentLoop.create('native-pi-ai-integration', { provider: 'native', model })
     ctx.tools.register({
       name: 'web_search', description: 'web_search', parameters: { type: 'object' },
       output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
       execute() { return 'local-search' },
     })
-
-    const agent = await ctx.agentLoop.create('native-pi-ai-integration', { provider: 'native', model })
+    assert.ok(ctx.tools.get('web_search'), 'late registration is visible at the native root')
+    assert.equal(ctx.tools.get('web_search', agent), undefined, 'the agent already denies inherited search')
     assert.equal(privacy.exclude({ sessionId: agent.id }), false)
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'test native history' }], source: { kind: 'user' } }))
     await agent.whenIdle()
@@ -185,6 +180,23 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
     assert.equal(diag.searchQueries, 1)
     assert.equal(diag.searchSources, 1)
     assert.equal(diag.promptLocalizedInLog, false)
+
+    await t.test('native reasoning selection passes XHigh and then Low through pi-ai and the search/replay hooks', async () => {
+      const selected = { provider: 'native', model }
+      const effortAgent = await ctx.agentLoop.create('native-effort', { ...selected, reasoningEffort: 'xhigh' })
+      for (const level of ['XHIGH', 'LOW']) {
+        if (level === 'LOW') effortAgent.model.select({ ...selected, reasoningEffort: 'low' })
+        const start = requests.length
+        effortAgent.followup(createUserMessage({ content: [{ type: 'text', text: level }], source: { kind: 'user' } }))
+        await effortAgent.whenIdle()
+        assert.ok(requests.length > start)
+        for (const { body } of requests.slice(start)) {
+          assert.deepEqual(body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: level })
+          assert.ok(body.tools.some(tool => tool.googleSearch))
+        }
+      }
+      assert.deepEqual(requests.at(-1).body.contents[1], { role: 'model', parts })
+    })
 
     await t.test('replays signed-empty SSE parts exactly through compact v2 replay', async t => {
       const signedEmptyParts = [
@@ -223,7 +235,7 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
       assert.equal(Object.hasOwn(result, 'id'), false, 'do not send the generated local ID in the restored wire exchange')
     })
 
-    await t.test('replays the prior tool step when DSH replaces the system instruction', async t => {
+    await t.test('replays the prior tool step across incremental system instructions', async t => {
       const promptBefore = 'Native history fixture: initial instruction.'
       const promptAfter = 'Native history fixture: revised instruction.'
       let prompt = promptBefore
@@ -244,7 +256,15 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
       await changedAgent.whenIdle()
       assert.equal(requests.length, requestStart + 3)
       const after = requests[requestStart + 2].body
-      assert.equal(instructionText(after), beforeInstruction.replace(promptBefore, promptAfter))
+      assert.equal(instructionText(after), beforeInstruction, 'the initial system message stays in the prefix')
+      const updates = changedAgent.session.snapshotEvents().filter(event => event.type === 'system/message')
+      assert.equal(updates.length, 2, 'only the initial prompt and changed section are committed')
+      const update = updates.at(-1).data.message
+      assert.deepEqual(update.source.sections.map(section => section.name), ['test:system-revision'])
+      assert.equal(update.content[update.source.sections[0].contentIndex].text, promptAfter)
+      const reminder = after.contents.find(entry => entry.role === 'user'
+        && entry.parts.some(part => part.text?.includes(promptAfter) && part.text.includes('<system-reminder>')))
+      assert.ok(reminder, 'pi-ai must send the revision to Gemini in history')
       assert.deepEqual(after.contents.slice(0, before.contents.length), before.contents,
         'the new system instruction must not suppress the retained native parts or their matching function response')
     })
@@ -273,10 +293,9 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
     // Dispose first host, reopen cold from JSONL, and verify both pi-ai replayState + native replay + projection.
     await stacks.pop()()
     const { ctx: fresh, privacy: freshPrivacy } = await boot({})
-    const stored = await fresh.sessionPersistence.open(agent.id, 'read')
+    const stored = await fresh.sessionData.open(agent.id, { mode: 'write' })
     try {
-      const record = await stored.read()
-      const messages = record.events.filter(event => event.type === 'assistant/message')
+      const messages = stored.snapshotEvents().filter(event => event.type === 'assistant/message')
       assert.equal(messages.length, 2)
       const first = messages[0]
       // Both pi-ai replayState and embedded native replay survive cold persistence.
@@ -293,7 +312,8 @@ test('installed DSH reuses pi-ai for streaming, persists native parts & pi-ai re
         type: 'text',
         text: '目前 **DeepSeek Harness (`@deepseek-ai/dsh`)** 的最新版本是 **0.2.2-rc.5**。',
       }])
-      const session = fresh.sessions.prepare(agent.id, { meta: record.header, seed: record.events })
+      const session = fresh.sessions.prepare(stored, { mode: 'restore' })
+      await stored.flush()
       assert.deepEqual(fresh.sessionProjections.snapshot(session).values[nativeSearchProjection.key], { 1: searchSummary })
       assert.deepEqual(fresh.sessionProjections.snapshot(session).values[diagnosticsProjection.key], diag)
       const dispose = fresh.sessions.enter(session)
@@ -339,10 +359,7 @@ test('installed DSH: compaction aligns prefix byte-for-byte on same route withou
     const { AgentLoop } = await load('dsh-agent-loop')
     const { ToolsService } = await load('dsh-tools')
     const { SystemPrompt } = await load('dsh-system-prompt')
-    const { SessionStore } = await load('dsh-session')
-    const { SessionProjectionRegistry } = await load('dsh-session-projection')
-    const persistence = await load('dsh-session-persistence-jsonl')
-    const executor = await load('dsh-tool-executor-native')
+    const nativeRegistry = await load('dsh-tool-registry-native')
     const { TokenMeter } = await load('dsh-token-meter')
     const { BasicCompactionEngine } = await load('dsh-compaction-basic')
 
@@ -394,22 +411,19 @@ test('installed DSH: compaction aligns prefix byte-for-byte on same route withou
         },
       })
       ctx.provide('credentials', { async resolve(ref) { return { value: `mock-${ref}` } }, async readRecord() {} })
-      for (const mod of [SessionStore, SessionProjectionRegistry]) {
-        const fiber = ctx.plugin(mod); fibers.push(fiber); await fiber
-      }
-      const persist = ctx.plugin(persistence, { root, compression: 'none' }); fibers.push(persist); await persist
+      await mountSessionServices(ctx, fibers, root)
       const meter = ctx.plugin(TokenMeter, {}); fibers.push(meter); await meter
       await ctx.loader.create({ id: 'llm', name: llmURL })
       await ctx.loader.create({ id: 'llm-pi-ai', name: 'cordis:pi', config: { providers: {
         native: {
           api: 'google-generative-ai', baseURL: 'https://native.test/v1beta', apiKeyEnv: 'NATIVE_KEY',
           models: [
-            { id: model, reasoningEfforts: { off: null, medium: 'medium', high: 'high' } },
+            { id: model, reasoningEfforts: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' } },
             { id: 'gemini-4-neon' },
           ],
         },
       } } })
-      for (const mod of [AgentRegistry, ToolsService, SystemPrompt, executor, AgentLoop]) {
+      for (const mod of [AgentRegistry, SystemPrompt, ToolsService, nativeRegistry, AgentLoop]) {
         const fiber = ctx.plugin(mod); fibers.push(fiber); await fiber
       }
       const compaction = ctx.plugin(BasicCompactionEngine, compactionConfig); fibers.push(compaction); await compaction
@@ -439,14 +453,8 @@ test('installed DSH: compaction aligns prefix byte-for-byte on same route withou
     // 1. Same-provider, same-model compaction with nativeHistory + googleSearch + XHigh enabled.
     const same = await boot({ auto: false })
     const agent = await same.ctx.agentLoop.create('compaction-same-route', {
-      provider: 'native', model, reasoningEffort: 'medium',
+      provider: 'native', model, reasoningEffort: 'xhigh',
     })
-    const enableXHigh = await same.routes.get(xhighPath).fetch(new Request(`http://localhost${xhighPath}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sessionId: agent.id, enabled: true }),
-    }))
-    assert.equal(enableXHigh.status, 200)
 
     agent.followup(createUserMessage({
       content: [{ type: 'text', text: 'Inspect native history and search state. '.repeat(20) }],
@@ -581,7 +589,6 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
   const originalFetch = globalThis.fetch
   const recorded = []
   let routes = { native: { localizePrompt: false, nativeHistory: true, googleSearch: true } }
-  let xhighEnabled = true
   let responseFactory = () => sse([frame([{ text: 'ok' }], 'STOP')])
   globalThis.fetch = async (input, init) => responseFactory(input, init)
   t.after(() => { globalThis.fetch = originalFetch })
@@ -594,7 +601,7 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
     logger: { warn() {} },
     on: (event, fn) => handlers.set(event, fn),
     effect: start => { cleanup = start() },
-  }, { routes: { get: () => routes } }, plugin.routeConfigOf, undefined, sessionId => xhighEnabled && sessionId === 'sess-1', (sessionId, snapshot) => {
+  }, { routes: { get: () => routes } }, plugin.routeConfigOf, undefined, (sessionId, snapshot) => {
     recorded.push({ sessionId, snapshot })
   })
   t.after(() => cleanup?.())
@@ -654,8 +661,7 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
       searchInjected: false,
       searchMode: 'skipped',
       localToolCount: 0,
-      xhighRequested: true,
-      xhighApplied: false,
+      responseModel: null,
       thinkingLevel: null,
       recordedBytes: null,
       recordedFrames: null,
@@ -663,7 +669,7 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
     },
   })
 
-  // 2. nativeHistory + googleSearch (mixed) + xhighApplied -> outbound then saved inbound.
+  // 2. nativeHistory + googleSearch (mixed) -> outbound then saved inbound.
   recorded.length = 0
   await runCall()
   assert.equal(recorded.length, 2)
@@ -682,9 +688,8 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
     searchInjected: true,
     searchMode: 'mixed',
     localToolCount: 1,
-    xhighRequested: true,
-    xhighApplied: true,
-    thinkingLevel: 'XHIGH',
+    responseModel: null,
+    thinkingLevel: null,
     recordedBytes: null,
     recordedFrames: null,
     recordStatus: null,
@@ -768,9 +773,8 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
     searchInjected: false,
     searchMode: 'skipped',
     localToolCount: 1,
-    xhighRequested: true,
-    xhighApplied: true,
-    thinkingLevel: 'XHIGH',
+    responseModel: null,
+    thinkingLevel: null,
     recordedBytes: null,
     recordedFrames: null,
     recordStatus: null,
@@ -849,7 +853,7 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
   assert.deepEqual(forwarded.at(-1).tools, [{ googleSearch: {} }], 'same-route compaction still aligns Search')
   assert.equal(recorded.length, reportCount)
 
-  routes = { native: { ...family, nativeHistory: false } }
+  routes = { native: { ...family, nativeHistory: false, googleSearch: true } }
   await runCall(followUp)
   assert.deepEqual(forwarded.at(-1).contents, compatibleBody.contents, 'the parent switch gates the saved child preference')
   assert.equal(lastSnapshot().crossModelReplayedTurns, null)
@@ -889,7 +893,6 @@ test('geminiTransport reports url-mismatch, tool modes, recording, and latest re
   await runCall(followUp)
   assert.equal(lastSnapshot().crossModelHttp400, true)
   routes = { native: { ...family, nativeHistory: false, localizePrompt: true } }
-  xhighEnabled = false
   upstream = undefined
   await runCall(followUp)
   assert.deepEqual(forwarded.at(-1), compatibleBody)

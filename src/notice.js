@@ -1,39 +1,72 @@
 const statusPath = '/api/dsh-gemini-native/status'
 const recentLimit = 256
 
-// Only confirm assemblies that can be rendered unambiguously. DSH supports
-// more elaborate template expressions; for those, omit the notice rather than
-// guessing at the request's effective prompt. Never change the assembly here.
+// Confirm only unambiguous assemblies, never mutate their contents here.
 function expectedPrompt({ sections, variables }) {
-  const texts = []
-  for (const { text, interpolate } of sections) {
-    if (interpolate === false) {
-      if (text) texts.push(text)
-      continue
+  const expected = new Map()
+  for (const { name, order, text, interpolate, retire, complete } of sections) {
+    if (retire) continue
+    if (complete || !name || expected.has(name)) return undefined
+    let rendered = text
+    if (interpolate !== false) {
+      // Do not scan substituted values a second time.
+      const variable = /\{\{([a-z][a-z0-9_]*)\}\}/gu
+      if (text.replace(variable, '').includes('{{')) return undefined
+      let invalid = false
+      rendered = text.replace(variable, (_, key) => {
+        if (typeof variables?.[key] !== 'string') { invalid = true; return '' }
+        return variables[key]
+      })
+      if (invalid) return undefined
     }
-    let invalid = false
-    // Test the template, not substituted values: DSH never scans values again.
-    const variable = /\{\{([a-z][a-z0-9_]*)\}\}/gu
-    if (text.replace(variable, '').includes('{{')) return undefined
-    const rendered = text.replace(variable, (_, key) => {
-      if (typeof variables[key] !== 'string') { invalid = true; return '' }
-      return variables[key]
-    })
-    if (invalid) return undefined
-    if (rendered) texts.push(rendered)
+    rendered = rendered.trim()
+    if (rendered) expected.set(name, { order, text: rendered })
   }
-  return texts.join('\n\n') || undefined
+  return expected.size ? expected : undefined
 }
 
-function effectivePrompt(messages) {
-  // DSH may append system updates in-history. Only the latest nonempty system
-  // message represents the prompt for this step; old Chinese nodes do not count.
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const { role, source, content } = messages[i]
-    if (role !== 'system' || source?.kind !== 'system-prompt') continue
-    const text = content.filter(block => block.type === 'text').map(block => block.text).join('\n')
-    if (text) return text
+// Only contentIndex identifies instructions. Replacement and retirement notices
+// may mention old translations, and a reset can have unowned notice blocks.
+export function promptUpdates({ source, content }) {
+  if (!Array.isArray(source?.sections) || !Array.isArray(content)) return null
+  const updates = new Map()
+  for (const section of source.sections) {
+    if (typeof section?.name !== 'string' || !section.name || updates.has(section.name)) return null
+    const { name, state, order, contentIndex } = section
+    if (state === 'retired') {
+      updates.set(name, null)
+      continue
+    }
+    if (state !== 'active' || !Number.isSafeInteger(contentIndex)) return null
+    const block = content[contentIndex]
+    if (block?.type !== 'text' || typeof block.text !== 'string') return null
+    updates.set(name, block.text ? { order, text: block.text } : null)
   }
+  return updates
+}
+
+function confirmsPrompt(messages, expected) {
+  const active = new Map()
+  let known = true
+  for (const message of messages) {
+    if (message.role !== 'system' || message.source?.kind !== 'system-prompt') continue
+    if (message.source.reset) {
+      active.clear()
+      known = true
+    }
+    const updates = promptUpdates(message)
+    if (!updates || message.source.complete) { known = false; continue }
+    for (const [name, section] of updates) {
+      if (section) active.set(name, section)
+      else active.delete(name)
+    }
+  }
+  if (!known || active.size !== expected.size) return false
+  for (const [name, { text, order }] of expected) {
+    const actual = active.get(name)
+    if (actual?.text !== text || actual.order !== order) return false
+  }
+  return true
 }
 
 function normalizeStats(stats) {
@@ -47,6 +80,14 @@ function normalizeStats(stats) {
 }
 
 const nonNegativeCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null
+
+function normalizeResponseModel(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const { first, last, status } = value
+  const validModel = name => typeof name === 'string' && /^[a-zA-Z0-9._:/@+-]{1,180}$/u.test(name)
+  return validModel(first) && validModel(last) && ['match', 'mismatch', 'changed', 'unknown'].includes(status)
+    ? { first, last, status } : null
+}
 
 function normalizeTransport(snapshot) {
   if (!snapshot || typeof snapshot !== 'object') return null
@@ -76,8 +117,7 @@ function normalizeTransport(snapshot) {
     searchMode: ['mixed', 'search-only', 'skipped', 'off'].includes(snapshot.searchMode) ? snapshot.searchMode : 'off',
     localToolCount: Number.isSafeInteger(snapshot.localToolCount) && snapshot.localToolCount >= 0
       ? snapshot.localToolCount : 0,
-    xhighRequested: snapshot.xhighRequested === true,
-    xhighApplied: snapshot.xhighApplied === true,
+    responseModel: normalizeResponseModel(snapshot.responseModel),
     thinkingLevel: typeof snapshot.thinkingLevel === 'string' && snapshot.thinkingLevel.length > 0
       ? snapshot.thinkingLevel : null,
     recordedBytes: Number.isSafeInteger(snapshot.recordedBytes) && snapshot.recordedBytes >= 0
@@ -143,7 +183,7 @@ export function localizationNotice(ctx, config, routeConfigOf) {
     if (!candidate || options.signal.aborted || candidate.sessionId !== options.sessionId || candidate.provider !== options.provider) return stream
     const confirmed = config.showStatusNotice.get() && candidate.prompt !== undefined
       && routeConfigOf(config.routes.get(), options.provider).localizePrompt
-      && effectivePrompt(options.messages) === candidate.prompt
+      && confirmsPrompt(options.messages, candidate.prompt)
     updateSession(candidate.sessionId, {
       localizedProvider: confirmed ? candidate.provider : null,
       prompt: confirmed && candidate.stats ? { provider: candidate.provider, ...candidate.stats } : null,

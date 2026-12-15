@@ -1,8 +1,8 @@
 {
   "name": "dsh-gemini-native",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
-  "description": "Native Gemini API features for DeepSeek Harness: history replay, Google Search, XHigh, and Simplified Chinese system prompts.",
+  "description": "Native Gemini API features for DeepSeek Harness: history replay, Google Search, response model diagnostics, and Simplified Chinese system prompts.",
   "author": "DreamAlone",
   "license": "MIT",
   "homepage": "https://github.com/DreamAlone666/dsh-gemini-native#readme",
@@ -22,8 +22,8 @@
   ],
   "type": "module",
   "engines": {
-    "node": ">=24.9.0",
-    "dsh": ">=0.2.2-rc.2 <0.3.0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": ">=0.3.0-rc.2 <0.4.0-0"
   },
   "exports": {
     ".": "./src/index.js",
@@ -41,11 +41,11 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.19.0"
+    "@deepseek-ai/schemastery": "~3.20.0"
   },
   "scripts": {
-    "test": "node --test",
-    "test:integration": "node -e \"if (!process.env.DSH_INSTALL_DIR) throw new Error('Set DSH_INSTALL_DIR to the installed @deepseek-ai/dsh package directory')\" && node --test"
+    "test": "node --test \"test/*.test.js\"",
+    "test:integration": "node -e \"if (!process.env.DSH_INSTALL_DIR) throw new Error('Set DSH_INSTALL_DIR to the installed @deepseek-ai/dsh package directory')\" && node --test \"test/*.test.js\""
   },
   "dsh": {
     "bundle": {
@@ -57,6 +57,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-model-selection",
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-settings-models"

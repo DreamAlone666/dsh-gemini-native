@@ -52,7 +52,8 @@ export function webSearchScope(ctx, child, config, routeConfigOf) {
     const provider = resolveAgentProvider(agent, providerOverride)
     if (usesNativeSearch(provider)) {
       if (restricted.has(agent)) return
-      if (!child.tools.get(DSH_WEB_SEARCH, agent)) return
+      // A PTC root exposes only run_code; before any root mounts, get() throws.
+      // Deny inherited bindings by name even if the tool registers later.
       const restrict = agent.ctx?.tools?.restrict
       if (typeof restrict !== 'function') return
       try {

@@ -1,5 +1,6 @@
 import { hasNativeReplay, isObject, nativeReplayBytes } from './generate-content.js'
 import { summarizeNativeEvent } from './native-search-projection.js'
+import { promptUpdates } from './notice.js'
 
 export const diagnosticsProjectionKey = 'geminiNativeDiagnostics'
 
@@ -69,6 +70,10 @@ function parseSharedCounters(value, label) {
   }
 }
 
+function validSectionFlag(pair) {
+  return Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && pair[0].length > 0 && isNullableBoolean(pair[1])
+}
+
 function parseState(value) {
   if (!isObject(value) || !hasExactKeys(value, stateKeys)) {
     throw new TypeError('Expected Gemini Native diagnostics state')
@@ -78,14 +83,12 @@ function parseState(value) {
     throw new TypeError('Invalid Gemini Native diagnostics state')
   }
   for (const item of value.systems) {
-    if (!isObject(item)
-      || Object.keys(item).length !== 2
-      || !Object.hasOwn(item, 'seq')
-      || !Object.hasOwn(item, 'localized')
-      || !isNonNegativeInt(item.seq)
-      || !isNullableBoolean(item.localized)) {
-      throw new TypeError('Invalid Gemini Native diagnostics system entry')
+    if (!isObject(item) || !isNonNegativeInt(item.seq)) throw new TypeError('Invalid diagnostics system sequence')
+    if (hasExactKeys(item, ['seq', 'localized']) && isNullableBoolean(item.localized)) continue
+    if (hasExactKeys(item, ['seq', 'reset', 'sections']) && typeof item.reset === 'boolean') {
+      if (item.sections === null || (Array.isArray(item.sections) && item.sections.every(validSectionFlag))) continue
     }
+    throw new TypeError('Invalid Gemini Native diagnostics system entry')
   }
   return value
 }
@@ -108,17 +111,54 @@ function systemTextOf(event) {
     .join('\n')
 }
 
+function systemEntry(event, fallback) {
+  const seq = isNonNegativeInt(event.seq) ? event.seq : fallback
+  const message = event.data?.message
+  if (message?.source?.sections === undefined) {
+    return { seq, localized: isLocalizedSystemText(systemTextOf(event)) }
+  }
+  // Store only the source name and a marker flag. A null flag clears this
+  // source; a null list means the effective prompt is unknown until a reset.
+  const updates = promptUpdates(message)
+  const sections = updates && !message.source.complete
+    ? Array.from(updates, ([name, section]) => [name, isLocalizedSystemText(section?.text)])
+    : null
+  return { seq, reset: message.source.reset === true, sections }
+}
+
 function computePromptLocalized(systems) {
-  return systems.findLast(item => item.localized !== null)?.localized ?? null
+  const active = new Map()
+  let legacy = null
+  let known = true
+  for (const item of systems) {
+    if ('localized' in item) {
+      if (item.localized !== null) {
+        legacy = item.localized
+        active.clear()
+      }
+      continue
+    }
+    if (item.reset) {
+      active.clear()
+      legacy = null
+      known = true
+    }
+    if (!item.sections || (legacy !== null && item.sections.length)) known = false
+    if (!known) continue
+    for (const [name, localized] of item.sections) {
+      if (localized === null) active.delete(name)
+      else active.set(name, localized)
+    }
+  }
+  if (!known) return null
+  return active.size ? [...active.values()].some(Boolean) : legacy
 }
 
 function applySystemSurface(state, event) {
   const op = event.surfaceOp
   if (op === 'append' || (op === undefined && event.type === 'system/message')) {
     if (event.type !== 'system/message') return state
-    const seq = isNonNegativeInt(event.seq) ? event.seq : state.systems.length
-    const localized = isLocalizedSystemText(systemTextOf(event))
-    const systems = [...state.systems, { seq, localized }]
+    const systems = [...state.systems, systemEntry(event, state.systems.length)]
     return { ...state, systems, promptLocalizedInLog: computePromptLocalized(systems) }
   }
   if (isObject(op) && op.op === 'replace' && Number.isSafeInteger(op.startSeq) && Number.isSafeInteger(op.endSeq)) {
@@ -134,9 +174,7 @@ function applySystemSurface(state, event) {
       }
     }
     if (event.type === 'system/message') {
-      const seq = isNonNegativeInt(event.seq) ? event.seq : systems.length
-      const localized = isLocalizedSystemText(systemTextOf(event))
-      const entry = { seq, localized }
+      const entry = systemEntry(event, systems.length)
       if (insertAt === -1) systems.push(entry)
       else systems.splice(insertAt, 0, entry)
     } else if (!removed) {
@@ -151,7 +189,7 @@ const viewCache = new WeakMap()
 
 export const diagnosticsProjection = {
   key: diagnosticsProjectionKey,
-  stateVersion: 1,
+  stateVersion: 2,
   stateSchema: { parse: parseState },
   init: () => ({
     assistantSteps: 0,

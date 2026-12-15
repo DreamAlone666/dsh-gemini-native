@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { mountSessionServices } from './dsh-runtime.js'
 import * as plugin from '../src/index.js'
 import { webSearchScope } from '../src/web-search-scope.js'
 
@@ -19,7 +20,6 @@ function makeHarness(initialRoutes = {}) {
   const piAiHandlers = new Map()
   const cleanups = []
   const agents = []
-  let hasGlobalWebSearch = true
   let restrictThrows = false
 
   function emitOn(map, event, ...args) {
@@ -52,7 +52,7 @@ function makeHarness(initialRoutes = {}) {
       ctx: {
         tools: {
           restrict(filter) {
-            if (restrictThrows) throw new Error('cannot restrict own-layer tool')
+            if (restrictThrows) throw new Error('restriction unavailable')
             assert.deepEqual(filter, { deny: ['web_search'] })
             restrictedCount += 1
             emitOn(childHandlers, 'tools/change')
@@ -101,11 +101,7 @@ function makeHarness(initialRoutes = {}) {
       get: id => agents.find(a => a.id === id || a.session.id === id),
     },
     tools: {
-      get: (name, agent) => {
-        if (name !== 'web_search') return { name }
-        if (!hasGlobalWebSearch) return undefined
-        return agent?.isRestricted() ? undefined : { name: 'web_search' }
-      },
+      get() { throw new Error('TOOL_REGISTRY_UNAVAILABLE') },
     },
     on(event, fn) {
       return register(childHandlers, event, fn)
@@ -130,7 +126,6 @@ function makeHarness(initialRoutes = {}) {
     emitPiAiUpdate: () => emitOn(piAiHandlers, 'loader/volatile-update'),
     setRoutes: next => { routes = next },
     setProviderProfile: (id, profile) => { profiles[id] = profile },
-    setHasGlobalWebSearch: value => { hasGlobalWebSearch = value },
     setRestrictThrows: value => { restrictThrows = value },
     dispose: () => {
       for (const fn of cleanups.splice(0)) fn()
@@ -222,22 +217,20 @@ test('webSearchScope syncs live agents, lifecycle events, re-entrancy, volatile 
   assert.equal(createdC.isRestricted(), false)
 })
 
-test('webSearchScope safely no-ops when web_search is absent or own-layer, and denies via tools/pre-execute', async () => {
-  const h = makeHarness({
-    geminiSearch: { localizePrompt: false, nativeHistory: false, googleSearch: true },
-    geminiPlain: { localizePrompt: false, nativeHistory: false, googleSearch: false },
-  })
-  h.setHasGlobalWebSearch(false)
-  const agent = h.makeAgent('a', 'geminiSearch')
-  h.addAgent(agent)
-
+test('webSearchScope denies before tool registration and still guards execution if restriction fails', async () => {
+  const h = makeHarness({ gemini: { googleSearch: true }, plain: { googleSearch: false } })
   webSearchScope(h.ctx, h.child, h.config, plugin.routeConfigOf)
-  assert.equal(agent.isRestricted(), false)
+  const early = h.makeAgent('early', 'gemini')
+  h.addAgent(early)
+  h.emit('agent/created', { agent: early })
+  assert.equal(early.restrictedCount(), 1)
+  h.emit('tools/change')
+  assert.equal(early.restrictedCount(), 1)
 
-  // Own-layer web_search: tools.get returns it, restrict() throws, must not crash
-  h.setHasGlobalWebSearch(true)
   h.setRestrictThrows(true)
-  assert.doesNotThrow(() => h.emit('tools/change'))
+  const agent = h.makeAgent('a', 'gemini')
+  h.addAgent(agent)
+  h.emit('agent/created', { agent })
   assert.equal(agent.isRestricted(), false)
 
   // Defense-in-depth tools/pre-execute denies web_search (exec.name) on googleSearch: true, allows web_fetch & non-search routes
@@ -247,7 +240,7 @@ test('webSearchScope safely no-ops when web_search is absent or own-layer, and d
   const allowedFetch = await h.runPreExecute({ name: 'web_fetch', agent })
   assert.equal(allowedFetch.kind, 'allow')
 
-  agent.model.setProvider('geminiPlain')
+  agent.model.setProvider('plain')
   const allowedPlain = await h.runPreExecute({ name: 'web_search', agent })
   assert.equal(allowedPlain.kind, 'allow')
 
@@ -265,13 +258,12 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
     const { AgentRegistry, assembleContextFor } = await load('dsh-agent')
     const { AgentLoop } = await load('dsh-agent-loop')
     const { ToolsService } = await load('dsh-tools')
+    const { ToolStep } = await load('dsh-tools/pipeline')
+    const { PtcInspectableValue } = await load('dsh-ptc-runtime')
     const { SystemPrompt, renderPrompt } = await load('dsh-system-prompt')
-    const { SessionStore } = await load('dsh-session')
-    const { SessionProjectionRegistry } = await load('dsh-session-projection')
-    const persistence = await load('dsh-session-persistence-jsonl')
     const { WebRuntime } = await load('dsh-web')
     const toolWeb = await load('dsh-tool-web')
-    const ptcExecutor = await load('dsh-tool-executor-ptc')
+    const ptcRegistry = await load('dsh-tool-registry-ptc')
 
     const tempDir = await mkdtemp(join(tmpdir(), 'dsh-gemini-native-ptc-'))
     const originalFetch = globalThis.fetch
@@ -303,7 +295,7 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
               code: [
                 'const hasSearch = typeof tools.web_search === "function";',
                 'const r = await tools.read_mock({ path: "a.txt" });',
-                'return { hasSearch, r };',
+                'inspect({ hasSearch, r });',
               ].join('\n'),
             },
           },
@@ -320,7 +312,7 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
             name: 'run_code',
             args: {
               description: 'Call DSH web_search on non-search route',
-              code: 'return await tools.web_search({ queries: ["dsh"] });',
+              code: 'inspect(await tools.web_search({ queries: ["dsh"] }));',
             },
           },
         }])
@@ -376,21 +368,22 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
             this[memberName] = toolName
           }
         }
+        const output = []
+        const inspect = value => output.push({
+          type: 'text', text: value instanceof PtcInspectableValue ? value.text : JSON.stringify(value),
+        })
         try {
-          const fn = new AsyncFunction(binding?.global ?? 'tools', errorName, spec.program)
-          const value = await fn(toolsObj, ToolCallError)
-          return { logs: [], ...(value === undefined ? {} : { value }) }
+          const fn = new AsyncFunction(binding?.global ?? 'tools', errorName, 'inspect', spec.program)
+          const value = await fn(toolsObj, ToolCallError, inspect)
+          return { output, ...(value === undefined ? {} : { value }) }
         } catch (error) {
-          return { logs: [], error: { kind: 'runtime', message: error?.message ?? String(error) } }
+          return { output, error: { kind: 'exception', message: error?.message ?? String(error) } }
         }
       },
       async release() {},
     })
 
-    for (const mod of [SessionStore, SessionProjectionRegistry]) {
-      const fiber = ctx.plugin(mod); fibers.push(fiber); await fiber
-    }
-    const persist = ctx.plugin(persistence, { root: tempDir, compression: 'none' }); fibers.push(persist); await persist
+    await mountSessionServices(ctx, fibers, tempDir)
     await ctx.loader.create({ id: 'llm', name: llmURL })
     await ctx.loader.create({
       id: 'llm-pi-ai',
@@ -412,7 +405,7 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
         },
       },
     })
-    for (const mod of [AgentRegistry, ToolsService, SystemPrompt, WebRuntime, AgentLoop]) {
+    for (const mod of [AgentRegistry, SystemPrompt, ToolsService, WebRuntime, AgentLoop]) {
       const fiber = ctx.plugin(mod); fibers.push(fiber); await fiber
     }
     const webToolsFiber = ctx.plugin(toolWeb, { fetch: true }); fibers.push(webToolsFiber); await webToolsFiber
@@ -433,7 +426,6 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
         return { url, statusCode: 200, body: { kind: 'text', content: 'fetched' }, truncated: false }
       },
     })
-    const ptcFiber = ctx.plugin(ptcExecutor, {}); fibers.push(ptcFiber); await ptcFiber
 
     ctx.tools.register({
       name: 'read_mock',
@@ -460,14 +452,41 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
       model: 'gemini-4-hydrogen',
     })
 
-    // Turn 1: gemini (googleSearch: true) — web_search absent from tools:sdk, tool:web_search, and run_code
+    assert.throws(() => ctx.tools.getAll(agent), { code: 'TOOL_REGISTRY_UNAVAILABLE' })
+    const ptcFiber = ctx.plugin(ptcRegistry, {}); fibers.push(ptcFiber); await ptcFiber
+    assert.deepEqual(ctx.tools.getAll(agent).map(tool => tool.name), ['run_code'])
+
+    const signal = new AbortController().signal
+    // dsh-tool-web owns its guidance independently of inherited restrictions.
+    // Check the actual SDK declarations, not mentions in general safety guidance.
+    async function checkBindings(visible) {
+      const toolStep = ToolStep.capture(ctx.tools, agent)
+      const assembly = await ctx.systemPrompt.assemble({
+        ...assembleContextFor(agent, signal), modelSelection: agent.model.current(), toolStep,
+      })
+      const sdk = assembly.sections.find(section => section.name === 'tools:sdk')?.text
+      assert.match(sdk, /\bread_mock:/u)
+      assert.match(sdk, /\bweb_fetch:/u)
+      assert.equal(/\bweb_search:/u.test(sdk), visible)
+      const probe = await ctx.tools.execute({ agent, signal, toolStep, calls: [{
+        type: 'tool-call', id: 'probe-bindings', name: 'run_code',
+        arguments: JSON.stringify({
+          description: 'Check the current search binding',
+          code: 'inspect(typeof tools.web_search === "function");',
+        }),
+      }] })
+      assert.deepEqual(probe.results[0].result.value.logs, [JSON.stringify(visible)])
+      return renderPrompt(assembly)
+    }
+    // Turn 1: Google Search replaces the inherited binding in the PTC SDK.
+    await checkBindings(false)
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Run PTC check' }], source: { kind: 'user' } }))
     await agent.whenIdle()
 
     assert.equal(requests.length, 2)
     const req1 = requests[0].body
     const sys1 = req1.systemInstruction.parts.map(p => p.text).join('\n')
-    assert.doesNotMatch(sys1, /\bweb_search\b/)
+    assert.doesNotMatch(sys1, /\bweb_search:/)
     assert.match(sys1, /\bread_mock\b/)
     assert.match(sys1, /\bweb_fetch\b/)
     assert.deepEqual(req1.tools.flatMap(tool => tool.functionDeclarations?.map(fn => fn.name) ?? []), ['run_code'])
@@ -480,16 +499,17 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
     assert.deepEqual(JSON.parse(fnResp1.functionResponse.response.output), { hasSearch: false, r: 'file:a.txt' })
     assert.equal(dshSearchCalls, 0)
 
-    // Turn 2: switch to plain (googleSearch: false) — web_search returns to tools:sdk, tool:web_search, and run_code
+    // Turn 2: switch to plain (googleSearch: false) — web_search returns to tools:sdk and run_code
     agent.model.select({ provider: 'plain', model: 'gemini-4-hydrogen' })
-    assert.ok(ctx.tools.get('web_search', agent))
+    await checkBindings(true)
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Use DSH search on plain' }], source: { kind: 'user' } }))
     await agent.whenIdle()
 
     assert.equal(requests.length, 4)
     const req3 = requests[2].body
-    const sys3 = req3.systemInstruction.parts.map(p => p.text).join('\n')
-    assert.match(sys3, /\bweb_search\b/)
+    assert.deepEqual(req3.systemInstruction, req1.systemInstruction)
+    assert.ok(req3.contents.some(entry => entry.role === 'user' && entry.parts.some(part =>
+      part.text?.includes('<system-reminder>') && /\bweb_search:/u.test(part.text))))
     assert.equal(req3.tools.some(tool => Object.hasOwn(tool, 'googleSearch')), false)
     const req4 = requests[3].body
     const fnResp2 = req4.contents.flatMap(c => c.parts ?? []).findLast(p => p.functionResponse?.name === 'run_code')
@@ -499,7 +519,7 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
 
     // Switch back to gemini (restricted again), then disable googleSearch live via real Loader volatile update
     agent.model.select({ provider: 'gemini', model: 'gemini-4-hydrogen' })
-    assert.equal(ctx.tools.get('web_search', agent), undefined)
+    await checkBindings(false)
 
     await ctx.loader.update(bundleId, {
       config: {
@@ -509,58 +529,46 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
         },
       },
     })
-    assert.ok(ctx.tools.get('web_search', agent))
+    await checkBindings(true)
 
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'Check restored after volatile update' }], source: { kind: 'user' } }))
     await agent.whenIdle()
 
     assert.equal(requests.length, 5)
     const req5 = requests[4].body
-    const sys5 = req5.systemInstruction.parts.map(p => p.text).join('\n')
-    assert.match(sys5, /\bweb_search\b/)
+    await checkBindings(true)
     assert.equal(req5.tools.some(tool => Object.hasOwn(tool, 'googleSearch')), false)
 
     // Keep the same agent and route id while the pi-ai profile changes API.
     await ctx.loader.update(bundleId, {
       config: { routes: { gemini: { localizePrompt: true, nativeHistory: false, googleSearch: true } } },
     })
-    assert.equal(ctx.tools.get('web_search', agent), undefined)
-    const signal = new AbortController().signal
     const selection = agent.model.current()
-    const promptContext = { ...assembleContextFor(agent, signal), modelSelection: selection }
-    assert.match(renderPrompt(await ctx.systemPrompt.assemble(promptContext)), /你是由 DeepSeek Harness/u)
+    assert.match(await checkBindings(false), /你是由 DeepSeek Harness/u)
 
     const { providers } = ctx.loader.resolve('llm-pi-ai').options.config
     await ctx.loader.update('llm-pi-ai', { config: { providers: {
       ...providers, gemini: { ...providers.gemini, api: 'openai-completions' },
     } } })
     assert.equal(agent.model.current().provider, selection.provider)
-    assert.ok(ctx.tools.get('web_search', agent))
-    const toolSet = await ctx.tools.resolve({ agent, modelSelection: selection, signal })
-    try {
-      const prompt = renderPrompt(await ctx.systemPrompt.assemble({ ...promptContext, toolSet }))
-      assert.match(prompt, /You are an AI agent powered by DeepSeek Harness/u)
-      assert.match(prompt, /\bweb_search\b/u)
-      const restored = await ctx.tools.execute({ agent, signal, toolSet, calls: [{
-        type: 'tool-call', id: 'call-ptc-protocol-change', name: 'run_code',
-        arguments: JSON.stringify({
-          description: 'Call local search on the same non-Gemini route',
-          code: 'return await tools.web_search({ queries: ["same route"] });',
-        }),
-      }] })
-      assert.equal(restored.results[0].result.isError, false)
-      assert.equal(dshSearchCalls, 2)
-      assert.equal(requests.length, 5, 'the protocol edit and PTC call have no model I/O')
-    } finally {
-      toolSet.dispose()
-    }
+    assert.match(await checkBindings(true), /You are an AI agent powered by DeepSeek Harness/u)
+    const restored = await ctx.tools.execute({ agent, signal, calls: [{
+      type: 'tool-call', id: 'call-ptc-protocol-change', name: 'run_code',
+      arguments: JSON.stringify({
+        description: 'Call local search on the same non-Gemini route',
+        code: 'return await tools.web_search({ queries: ["same route"] });',
+      }),
+    }] })
+    assert.equal(restored.results[0].result.isError, false)
+    assert.equal(dshSearchCalls, 2)
+    assert.equal(requests.length, 5, 'the protocol edit and PTC call have no model I/O')
 
     await ctx.loader.update('llm-pi-ai', { config: { providers } })
-    assert.equal(ctx.tools.get('web_search', agent), undefined)
+    await checkBindings(false)
     await ctx.loader.update('llm-pi-ai', { config: { providers: { plain: providers.plain } } })
-    assert.ok(ctx.tools.get('web_search', agent), 'withdrawing the route also removes the plugin restriction')
+    await checkBindings(true) // withdrawing the route removes the restriction
     await ctx.loader.update('llm-pi-ai', { config: { providers } })
-    assert.equal(ctx.tools.get('web_search', agent), undefined)
+    await checkBindings(false)
 
     // Disabling the plugin restores web_search when the Gemini route still exists.
     await ctx.loader.update(bundleId, {
@@ -571,7 +579,7 @@ test('installed DSH PTC: switching the same provider protocol and removing it re
       },
       disabled: true,
     })
-    assert.ok(ctx.tools.get('web_search', agent))
+    await checkBindings(true)
 
     // Re-enable plugin and verify defense-in-depth tools/pre-execute blocks an agent.ctx-local web_search
     await ctx.loader.update(bundleId, {

@@ -7,7 +7,6 @@ import { hasNativeReplay } from './generate-content.js'
 import { nativeSearchProjection } from './native-search-projection.js'
 import { diagnosticsProjection } from './diagnostics-projection.js'
 import { isGeminiProvider, webSearchScope } from './web-search-scope.js'
-import { xhighState } from './xhigh.js'
 
 export const inject = ['systemPrompt']
 
@@ -64,18 +63,25 @@ const translations = new Map(Object.entries({
   ...toolPrompts,
 }).map(([name, variants]) => [name, new Map(variants)]))
 
+function translatedText({ name, text }) {
+  const variants = translations.get(name)
+  if (name !== 'tool:subagent') return variants?.get(text)
+  const limit = /The concurrency limit of all the subagents is ([1-9]\d*)\./u.exec(text)?.[1]
+  if (!Number.isSafeInteger(Number(limit))) return undefined
+  return variants.get(text.replace(limit, '{limit}'))?.replace('{limit}', limit)
+}
+
 function localizeSections(presentation) {
-  let changed = false
+  if (presentation.sections.some(section => section.complete)) return { localized: presentation }
   let total = 0
   let matched = 0
   const missedBuiltins = []
   const sections = presentation.sections.map(section => {
-    if (typeof section?.text !== 'string' || section.text.length === 0) return section
+    if (section.retire || typeof section.text !== 'string' || !section.text.trim()) return section
     total += 1
-    const text = translations.get(section.name)?.get(section.text)
+    const text = translatedText(section)
     if (text !== undefined) {
       matched += 1
-      changed = true
       return { ...section, text }
     }
     if (translations.has(section.name) && missedBuiltins.length < 6 && !missedBuiltins.includes(section.name)) {
@@ -84,7 +90,7 @@ function localizeSections(presentation) {
     return section
   })
   return {
-    localized: changed ? { ...presentation, sections } : presentation,
+    localized: matched ? { ...presentation, sections } : presentation,
     stats: { matched, total, missedBuiltins },
   }
 }
@@ -94,7 +100,6 @@ export function apply(ctx, config) {
   let notice
   const reportFor = sessionId => observerFor?.reportFor(sessionId)
   const recordTransport = (sessionId, snapshot) => notice?.recordTransport?.(sessionId, snapshot)
-  const xhigh = ctx.inject ? xhighState(ctx) : undefined
   ctx.inject?.(['sessionProjections'], child => {
     child.effect(async () => {
       const results = await Promise.allSettled([
@@ -123,7 +128,7 @@ export function apply(ctx, config) {
     })
   })
   ctx.inject?.(['llm', 'loader'], child => geminiTransport(
-    child, config, routeConfigOf, reportFor, sessionId => xhigh.isEnabled(sessionId), recordTransport,
+    child, config, routeConfigOf, reportFor, recordTransport,
     provider => isGeminiProvider(child, provider),
   ))
   ctx.inject?.(['tools', 'agents', 'llm', 'loader'], child => webSearchScope(ctx, child, config, routeConfigOf))

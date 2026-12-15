@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Gemini Native",
-    "description": "Use Gemini's native history replay, Google Search, and XHigh alongside Simplified Chinese system prompts in DeepSeek Harness. Configure Gemini API routes in Settings → Models. Native history replay and the status notice are on by default; Search and localization are opt-in. Replay stores extra response data in the Session log."
+    "description": "Use Gemini's native history replay, Google Search, and response model diagnostics alongside Simplified Chinese system prompts in DeepSeek Harness. Configure Gemini API routes in Settings → Models. Native history replay and the status notice are on by default; Search and localization are opt-in. Replay stores extra response data in the Session log."
   }
 }

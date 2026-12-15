@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { mountSessionServices } from './dsh-runtime.js'
 import * as plugin from '../src/index.js'
 import { hasNativeReplay } from '../src/generate-content.js'
 
@@ -32,17 +33,20 @@ test('real Models settings mutate the same provider to and from Gemini, reusing 
     await writeFile(new URL(configURL), JSON.stringify([]))
     const ctx = new Context()
     const loader = ctx.plugin(class extends Loader { commit() {} }, { baseUrl: configURL })
-    const system = ctx.plugin(SystemPrompt)
+    const fibers = []
     const originalFetch = globalThis.fetch
     let settings
     t.after(async () => {
       globalThis.fetch = originalFetch
       await loader.dispose()
       await settings?.dispose()
-      await system.dispose()
+      for (const fiber of fibers.reverse()) await fiber.dispose()
       await rm(root, { recursive: true, force: true })
     })
     await loader
+    await mountSessionServices(ctx, fibers)
+    const system = ctx.plugin(SystemPrompt)
+    fibers.push(system)
     await system
     ctx.loader.builtins.pi = pi
     ctx.loader.builtins.geminiNative = plugin
@@ -92,6 +96,7 @@ test('real Models settings mutate the same provider to and from Gemini, reusing 
     let gatewayStatus = 200
     let rejectBody
     let replyParts = defaultParts
+    let replyFrames
     globalThis.fetch = async (input, init) => {
       const path = new URL(input).pathname
       const headers = new Headers(init.headers)
@@ -101,7 +106,7 @@ test('real Models settings mutate the same provider to and from Gemini, reusing 
         return Response.json({ error: { message: gatewayError } }, { status: gatewayStatus === 200 ? 400 : gatewayStatus })
       }
       const payload = { candidates: [{ content: { role: 'model', parts: replyParts }, finishReason: 'STOP' }] }
-      return new Response(`data: ${JSON.stringify(payload)}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+      return new Response((replyFrames ?? [payload]).map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
     }
     const prepare = async (options = {}, { loop = true, provider = routeId, targetModel = model } = {}) => {
       const prepared = await ctx.llm.prepareCall({ provider, model: targetModel })
@@ -179,6 +184,40 @@ test('real Models settings mutate the same provider to and from Gemini, reusing 
     assert.ok(!requests.at(-1).body.tools.some(tool => tool.googleSearch))
     assert.deepEqual(route().value.providers[routeId], originalRoute)
 
+    const readTelemetry = async sessionId => {
+      const path = '/api/dsh-gemini-native/status'
+      const response = await fetchRoutes.get(path).fetch(new Request(`http://localhost${path}?sessionId=${sessionId}`))
+      assert.match(response.headers.get('content-type'), /^text\/event-stream/u)
+      const reader = response.body.getReader()
+      try {
+        const frame = await reader.read()
+        assert.equal(frame.done, false)
+        return JSON.parse(new TextDecoder().decode(frame.value).slice('data: '.length)).transport
+      } finally {
+        await reader.cancel()
+      }
+    }
+
+    await t.test('real pi-ai stream reports a changed STOP version without retrying or modifying replay', async t => {
+      const sessionId = 'models-version-change'
+      const responseId = 'test-private-id'
+      const last = '3.1-flash-lite-05-2026'
+      replyFrames = [
+        { responseId, modelVersion: model, candidates: [{ content: { role: 'model', parts: defaultParts } }] },
+        { responseId, modelVersion: last, candidates: [{ finishReason: 'STOP' }] },
+      ]
+      t.after(() => { replyFrames = undefined })
+      const before = requests.length
+      const chunk = await finish(await prepare({ sessionId }))
+      assert.equal(requests.length, before + 1)
+      assert.ok(isNative(chunk))
+      const report = await readTelemetry(sessionId)
+      assert.deepEqual(report.responseModel, { first: model, last, status: 'changed' })
+      assert.equal(report.recordStatus, 'saved')
+      assert.ok(!JSON.stringify(report).includes(responseId))
+      assert.ok(!fetchRoutes.has('/api/dsh-gemini-native/xhigh'))
+    })
+
     await t.test('a provider opt-in replays Gemini 4 history across models and can be cleared after HTTP 400', async t => {
       const neon = 'gemini-4-neon'
       const neonResource = 'models/GEMINI-4-NEON'
@@ -189,27 +228,15 @@ test('real Models settings mutate the same provider to and from Gemini, reusing 
       assert.equal(nativeForm().value.routes[routeId], undefined, 'start with no provider override')
 
       const sessionId = 'models-offline-family'
-      const statusPath = '/api/dsh-gemini-native/status'
       const checkStatus = async (replayed, warned, candidates) => {
-        // Connect after consuming the LLM stream so this is the settled snapshot,
-        // not a transient frame that could be overwritten by stream finalization.
-        const response = await fetchRoutes.get(statusPath).fetch(new Request(`http://localhost${statusPath}?sessionId=${sessionId}`))
-        assert.match(response.headers.get('content-type'), /^text\/event-stream/u)
-        const reader = response.body.getReader()
-        try {
-          const frame = await reader.read()
-          assert.equal(frame.done, false)
-          const { transport } = JSON.parse(new TextDecoder().decode(frame.value).slice('data: '.length))
-          const expected = {
-            provider: routeId, model: neon, totalHistoryTurns: 1, currentModelHistoryTurns: 0,
-            replayedHistoryTurns: replayed, sameModelReplayedTurns: 0,
-            crossModelReplayedTurns: replayed, crossModelHttp400: warned,
-            ...(candidates === undefined ? {} : { crossModelCandidateTurns: candidates }),
-          }
-          for (const [key, value] of Object.entries(expected)) assert.equal(transport?.[key], value, key)
-        } finally {
-          await reader.cancel()
+        const transport = await readTelemetry(sessionId)
+        const expected = {
+          provider: routeId, model: neon, totalHistoryTurns: 1, currentModelHistoryTurns: 0,
+          replayedHistoryTurns: replayed, sameModelReplayedTurns: 0,
+          crossModelReplayedTurns: replayed, crossModelHttp400: warned,
+          ...(candidates === undefined ? {} : { crossModelCandidateTurns: candidates }),
         }
+        for (const [key, value] of Object.entries(expected)) assert.equal(transport?.[key], value, key)
       }
 
       const signature = label => Buffer.from(label).toString('base64')

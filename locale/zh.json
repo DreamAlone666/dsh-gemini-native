@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Gemini Native",
-    "description": "在 DeepSeek Harness 中使用 Gemini 原生历史回放、Google 搜索、XHigh 和简体中文系统提示词。在「设置 → 模型」中按 Gemini API 供应商配置。原生回放和状态提示默认开启，搜索和汉化需手动开启。回放会把额外的响应数据写入会话日志。"
+    "description": "在 DeepSeek Harness 中使用 Gemini 原生历史回放、Google 搜索、响应型号诊断 和简体中文系统提示词。在「设置 → 模型」中按 Gemini API 供应商配置。原生回放和状态提示默认开启，搜索和汉化需手动开启。回放会把额外的响应数据写入会话日志。"
   }
 }

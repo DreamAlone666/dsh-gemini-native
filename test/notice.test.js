@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 import * as plugin from '../src/index.js'
 import { localizationNotice } from '../src/notice.js'
+import { mountSessionServices, openTestSession } from './dsh-runtime.js'
 
 const installed = process.env.DSH_INSTALL_DIR
 const URL = 'http://localhost/api/dsh-gemini-native/status?sessionId=session-a'
@@ -12,21 +13,40 @@ const geminiProvider = 'gemini-relay'
 const otherProvider = 'other-provider'
 const model = 'gemini-4-argon'
 const chineseIdentity = '你是由 DeepSeek Harness 驱动的 AI 智能体。'
-const send = text => ({ role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text }] })
+const send = text => ({
+  role: 'system', content: [{ type: 'text', text }],
+  source: { kind: 'system-prompt', sections: [{ name: 'harness:identity', state: 'active', order: 0, contentIndex: 0 }] },
+})
 
-test('installed DSH: notice confirms the actual localized request per provider, not selection or inherited text', { skip: !installed, timeout: 5000 }, async t => {
+async function installedFixture(t) {
   const require = createRequire(join(installed, 'package.json'))
   const load = spec => import(pathToFileURL(require.resolve(spec)).href)
   const { Context } = await load('@deepseek-ai/cordis')
-  const { SystemPrompt, renderPrompt } = await load('@deepseek-ai/dsh-system-prompt')
+  const { SystemPrompt } = await load('@deepseek-ai/dsh-system-prompt')
   const ctx = new Context()
   const routes = new Map()
+  const fibers = []
   ctx.provide('connection', { fetch: { register(def) { routes.set(def.path, def); return () => routes.delete(def.path) } } })
-  const sys = await ctx.plugin(SystemPrompt, { personaPrefix: 'You are a coding agent powered by the {{model}} model.' })
-  t.after(() => sys.dispose())
+  await mountSessionServices(ctx, fibers)
+  fibers.push(await ctx.plugin(SystemPrompt, { personaPrefix: 'You are a coding agent powered by the {{model}} model.' }))
   ctx.systemPrompt.variable('model', context => context.modelSelection?.model)
+  const { session, close } = await openTestSession(ctx, 'session-a')
+  t.after(async () => {
+    await close()
+    for (const fiber of fibers.reverse()) await fiber.dispose()
+  })
+  async function assemble(signal, provider = geminiProvider) {
+    const assembly = await ctx.systemPrompt.assemble({ signal, session, agent: { id: session.id }, modelSelection: { provider, model } })
+    for (const { message, intent } of assembly.systemUpdates(false)) session.append('system/message', { message }, intent)
+    return session.surface.systemNodes.map(({ seq }) => session.eventAt(seq).data.message)
+  }
+  return { ctx, routes, fibers, assemble }
+}
+
+test('installed DSH: notice confirms the actual localized request per provider, not selection or inherited text', { skip: !installed, timeout: 5000 }, async t => {
+  const { ctx, routes, fibers, assemble } = await installedFixture(t)
   const fiber = await ctx.plugin(plugin, { showStatusNotice: false })
-  t.after(() => fiber.dispose())
+  fibers.push(fiber)
   const path = '/api/dsh-gemini-native/status'
   const route = () => routes.get(path)
   assert.equal(route().path, path)
@@ -53,12 +73,11 @@ test('installed DSH: notice confirms the actual localized request per provider, 
       sessionId, signal, provider, model: selectedModel, messages,
     }), () => streamStub), streamStub)
   }
-  function assemble(signal, provider = geminiProvider, selectedModel = model) {
-    return ctx.systemPrompt.assemble({ signal, agent: { id: 'session-a' }, modelSelection: { provider, model: selectedModel } })
-  }
   const signal = new AbortController().signal
-  const localized = renderPrompt(await assemble(signal, geminiProvider))
-  assert.match(localized, /你是由 gemini-4-argon 模型/u)
+  const localized = await assemble(signal)
+  assert.equal(localized.length, 1)
+  assert.equal(localized[0].content.length, 2)
+  assert.match(localized[0].content[1].text, /你是由 gemini-4-argon 模型/u)
 
   // Before a request, and for foreign signals, sessions, or providers, no positive evidence.
   const snapshot = async () => {
@@ -67,26 +86,51 @@ test('installed DSH: notice confirms the actual localized request per provider, 
     finally { await probe.cancel() }
   }
   assert.equal(await snapshot(), null)
-  request({ signal: AbortSignal.timeout(100), messages: [send(localized)] })
-  request({ sessionId: 'session-b', signal, messages: [send(localized)] })
-  request({ signal, provider: otherProvider, messages: [send(localized)] })
+  request({ signal: AbortSignal.timeout(100), messages: localized })
+  request({ sessionId: 'session-b', signal, messages: localized })
+  request({ signal, provider: otherProvider, messages: localized })
   assert.equal(await snapshot(), null)
-  request({ signal, provider: geminiProvider, messages: [send(localized)] })
+  const head = localized[0]
+  for (const extra of [
+    { ...head, source: { kind: 'system-prompt' } },
+    { ...head, content: [] },
+    { ...head, content: [{ type: 'text', text: 'Overridden' }, head.content[1]] },
+  ]) {
+    request({ signal, messages: [head, extra] })
+    assert.equal(await snapshot(), null)
+  }
+  request({ signal, provider: geminiProvider, messages: localized })
   assert.equal(await read(), geminiProvider)
 
-  // A complete custom prompt can coincidentally contain a known translation;
-  // the complete assembled translation did not go into this request.
+  // No new message on an unchanged attempt. Later system messages are deltas,
+  // not new whole prompts. Retirement notices do not count as sections.
+  assert.equal((await assemble(signal)).length, 1)
+  let status = '   plan active  '
+  const retire = ctx.systemPrompt.section({ name: 'test:plan', order: 25, text: () => status, replacement: chineseIdentity })
+  request({ signal, messages: await assemble(signal) })
+  assert.equal(await read(), geminiProvider, 'one more section counted')
+  status = 'plan inactive'
+  const replaced = await assemble(signal)
+  assert.equal(replaced.at(-1).source.sections[0].contentIndex, 1)
+  request({ signal, messages: replaced })
+  assert.equal(await snapshot(), geminiProvider)
+  retire()
+  const retired = await assemble(signal)
+  assert.equal(retired.at(-1).source.sections[0].state, 'retired')
+  request({ signal, messages: retired })
+  assert.equal(await read(), geminiProvider, 'retirement restores the original count')
+
+  // A complete custom prompt can coincidentally contain a known translation.
   const complete = ctx.systemPrompt.section({ name: 'custom', order: 0, text: chineseIdentity, complete: true })
-  const custom = renderPrompt(await assemble(signal, geminiProvider))
-  assert.equal(custom, chineseIdentity)
-  request({ signal, provider: geminiProvider, messages: [send(localized), send(custom)] })
+  const custom = await assemble(signal)
+  assert.equal(custom.at(-1).source.complete, true)
+  request({ signal, messages: custom })
   assert.equal(await read(), null)
   complete()
 
-  request({ signal, provider: geminiProvider, messages: [send(renderPrompt(await assemble(signal, geminiProvider)))] })
+  request({ signal, messages: await assemble(signal) })
   assert.equal(await read(), geminiProvider)
-  const switched = renderPrompt(await assemble(signal, otherProvider))
-  request({ signal, provider: otherProvider, messages: [send(localized), send(switched)] })
+  request({ signal, provider: otherProvider, messages: await assemble(signal, otherProvider) })
   assert.equal(await read(), null)
   abort.abort()
   assert.equal(await read(), undefined)
@@ -168,7 +212,7 @@ test('status SSE sends only structured stats, omits upstream host, and enforces 
   // Confirm localized prompt + stats.
   const signal = new AbortController().signal
   const localizedPresentation = {
-    sections: [{ text: chineseIdentity, interpolate: false }],
+    sections: [{ name: 'harness:identity', order: 0, text: chineseIdentity, interpolate: false }],
     variables: {},
   }
   const stats = { matched: 4, total: 6, missedBuiltins: ['tool:read', 'tool:edit'] }
@@ -203,8 +247,7 @@ test('status SSE sends only structured stats, omits upstream host, and enforces 
     searchInjected: true,
     searchMode: 'mixed',
     localToolCount: 3,
-    xhighRequested: true,
-    xhighApplied: true,
+    responseModel: null,
     thinkingLevel: 'XHIGH',
     recordedBytes: null,
     recordedFrames: null,
@@ -269,6 +312,25 @@ test('status SSE sends only structured stats, omits upstream host, and enforces 
   })
 })
 
+test('status SSE exposes only validated response model fields', async t => {
+  const f = noticeFixture()
+  t.after(() => f.dispose())
+  async function check(responseModel) {
+    f.notice.recordTransport('session-a', { provider: geminiProvider, model, responseModel })
+    const reader = f.route().fetch(new Request(URL)).body.getReader()
+    try { return (await readSseJson(reader)).transport.responseModel } finally { await reader.cancel() }
+  }
+  const valid = { first: 'models/gemini+v.1_2@alias:3', last: 'a'.repeat(180), status: 'changed' }
+  for (const status of ['match', 'mismatch', 'changed', 'unknown']) {
+    assert.deepEqual(await check({ ...valid, status, responseId: 'not-shared', content: 'secret' }), { ...valid, status })
+  }
+  for (const invalid of [undefined, null, '', 'a b', 'b\n', [], 123, 'a'.repeat(181)]) {
+    assert.equal(await check({ ...valid, first: invalid }), null)
+    assert.equal(await check({ ...valid, last: invalid }), null)
+  }
+  assert.equal(await check({ ...valid, status: 'guessed' }), null)
+})
+
 test('status SSE validates replay partitions separately from source totals and HTTP 400 attribution', async t => {
   const f = noticeFixture({ showStatusNotice: true, routes: {} })
   t.after(() => f.dispose())
@@ -316,16 +378,7 @@ test('status SSE validates replay partitions separately from source totals and H
 })
 
 test('installed DSH: status SSE computes prompt stats (matched, total, missedBuiltins capped at 6) without leaking prompt text', { skip: !installed, timeout: 5000 }, async t => {
-  const require = createRequire(join(installed, 'package.json'))
-  const load = spec => import(pathToFileURL(require.resolve(spec)).href)
-  const { Context } = await load('@deepseek-ai/cordis')
-  const { SystemPrompt, renderPrompt } = await load('@deepseek-ai/dsh-system-prompt')
-  const ctx = new Context()
-  const routes = new Map()
-  ctx.provide('connection', { fetch: { register(def) { routes.set(def.path, def); return () => routes.delete(def.path) } } })
-  const sys = await ctx.plugin(SystemPrompt, { personaPrefix: 'You are a coding agent powered by the {{model}} model.' })
-  t.after(() => sys.dispose())
-  ctx.systemPrompt.variable('model', context => context.modelSelection?.model)
+  const { ctx, routes, fibers, assemble } = await installedFixture(t)
 
   // Add 7 built-in-named sections with customized text (should cap missedBuiltins at 6),
   // 1 empty built-in section (must be ignored for both total and missedBuiltins),
@@ -342,7 +395,7 @@ test('installed DSH: status SSE computes prompt stats (matched, total, missedBui
     routes: { [geminiProvider]: { localizePrompt: true, nativeHistory: false, googleSearch: false } },
     showStatusNotice: true,
   })
-  t.after(() => fiber.dispose())
+  fibers.push(fiber)
 
   const abort = new AbortController()
   t.after(() => abort.abort())
@@ -351,19 +404,10 @@ test('installed DSH: status SSE computes prompt stats (matched, total, missedBui
   assert.deepEqual(await readSseJson(reader), { localizedProvider: null, prompt: null, transport: null })
 
   const signal = new AbortController().signal
-  const assembled = await ctx.systemPrompt.assemble({
-    signal,
-    agent: { id: 'session-a' },
-    modelSelection: { provider: geminiProvider, model },
-  })
-  const rendered = renderPrompt(assembled)
+  const messages = await assemble(signal)
   const streamStub = { async *[Symbol.asyncIterator]() {} }
   ctx.waterfall({}, 'llm/stream', Object.freeze({
-    sessionId: 'session-a',
-    signal,
-    provider: geminiProvider,
-    model,
-    messages: [send(rendered)],
+    sessionId: 'session-a', signal, provider: geminiProvider, model, messages,
   }), () => streamStub)
 
   const frame = await readSseJson(reader)

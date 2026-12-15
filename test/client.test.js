@@ -248,8 +248,6 @@ async function loadClient({
   modelsStatus = 'ready',
   directoryCurrent = { provider: 'google', model: 'gemini-4' },
   directoryGroups = [],
-  subagentSessions = new Set(),
-  fetchImpl = null,
   trackSubscriptions = false,
   withDom = true,
   withReactDom = true,
@@ -285,17 +283,6 @@ async function loadClient({
     }
   }
 
-  async function mockFetch(url, options) {
-    fetchCalls.push({ url, options })
-    if (fetchImpl) return fetchImpl(url, options)
-    const parsed = JSON.parse(options?.body ?? '{}')
-    return {
-      ok: true,
-      status: 200,
-      async json() { return { enabled: parsed.enabled === true } },
-    }
-  }
-
   const sandbox = {
     window: {
       location: { origin: 'http://localhost' },
@@ -327,7 +314,7 @@ async function loadClient({
     Promise,
     Error,
     EventSource: MockEventSource,
-    fetch: mockFetch,
+    fetch: async (...args) => { fetchCalls.push(args) },
   }
   vm.runInNewContext(source, sandbox)
   assert.equal(registeredModule.id, 'dsh-gemini-native')
@@ -377,19 +364,12 @@ async function loadClient({
       },
     },
     inject(_deps, fn) {
-      const sessions = {
-        subagentAddress(sessionId) {
-          return subagentSessions.has(sessionId) ? { mode: 'continuable' } : undefined
-        },
-      }
       fn({
         modelDirectories: {
           directoryFor() {
             return { store: { subscribe: () => () => {}, getSnapshot: () => ({ current: currentDirectory, groups: directoryGroups }) } }
           },
         },
-        sessions,
-        get(key) { return key === 'sessions' ? sessions : undefined },
         slots: ctx.slots,
       })
     },
@@ -427,16 +407,8 @@ test('injects scoped .dsh-gn-* styles into document.head and cleans up on dispos
   const css = styleNodes[0].textContent
   assert.ok(css.includes('.dsh-gn-dock-pill'))
   assert.ok(css.includes('.dsh-gn-diag-panel'))
-  assert.ok(css.includes('.dsh-gn-xhigh-wrap'))
-  assert.ok(css.includes('.dsh-gn-xhigh'))
-  assert.ok(css.includes('.dsh-gn-xhigh-glyph'))
-  assert.ok(css.includes('.dsh-gn-xhigh-error'))
-  assert.ok(css.includes('.dsh-gn-model-opt-row'))
-  assert.ok(css.includes('.dsh-gn-model-opt-switch'))
-  assert.ok(css.includes('corner-shape: round'))
   assert.ok(css.includes('.dsh-gn-search-row'))
   assert.ok(css.includes('--dsw-alias-label-tertiary'))
-  assert.ok(css.includes('--dsw-alias-state-business-tertiary'))
   assert.ok(css.includes('font-weight: 500'))
   assert.ok(css.includes('border: none'))
 
@@ -598,6 +570,8 @@ test('plugin details summarize family replay only for active Gemini provider ove
   }))
   const entries = tree => findAll(tree, node => node.type === 'li')
     .map(node => [node.props.key, collectText(node).join(' ')])
+  assert.match(collectText(renderDetails()).join(' '), /点击.*实时诊断。开启原生历史回放或 Google 搜索后，可查看型号回执。关闭实时诊断不影响回放、搜索和提示词汉化/u)
+  assert.match(collectText(renderDetails(env.tEn)).join(' '), /Click.*live diagnostics.*Model reports require native history replay or Google Search.*leaves replay, search, and prompt localization unchanged/u)
   const summary = 'Gemini 4 互通 · 实验性'
   const list = entries(renderDetails())
   assert.deepEqual(list.filter(([, text]) => text.includes(summary)).map(([id]) => id), ['live'])
@@ -689,7 +663,6 @@ test('NativeStatusNotice pill uses StatsPills classes, opens portaled diagnostic
   assert.equal(seps.length, 2)
   assert.equal(collectText(btn).join(''), '提示词汉化已开启·原生历史·Google 搜索')
 
-  // The panel needs only the status SSE; XHigh state belongs to its controls.
   assert.equal(env.eventSources.length, 1)
   const [statusStream] = env.eventSources
   assert.equal(statusStream.url, 'http://localhost/api/dsh-gemini-native/status?sessionId=sess-diag')
@@ -709,9 +682,6 @@ test('NativeStatusNotice pill uses StatsPills classes, opens portaled diagnostic
       searchInjected: true,
       searchMode: 'mixed',
       localToolCount: 2,
-      xhighRequested: true,
-      xhighApplied: true,
-      thinkingLevel: 'XHIGH',
       recordedBytes: 2048,
       recordedFrames: 5,
       recordStatus: 'saved',
@@ -748,7 +718,6 @@ test('NativeStatusNotice pill uses StatsPills classes, opens portaled diagnostic
   assert.doesNotMatch(dialogText, /未命中|部分回退/u)
   assert.ok(dialogText.includes('已自动排除上传'))
   assert.ok(dialogText.includes('混用 2 个本地工具 · 本会话 2 次'))
-  assert.doesNotMatch(dialogText, /Thinking|XHIGH/u)
 
   const savedDiag = diagProjection
   diagProjection = undefined
@@ -827,9 +796,6 @@ test('NativeStatusNotice pill uses StatsPills classes, opens portaled diagnostic
       searchInjected: false,
       searchMode: 'skipped',
       localToolCount: 1,
-      xhighRequested: false,
-      xhighApplied: false,
-      thinkingLevel: null,
       recordedBytes: 0,
       recordedFrames: 0,
       recordStatus: 'overflow',
@@ -880,11 +846,153 @@ test('NativeStatusNotice pill uses StatsPills classes, opens portaled diagnostic
   findAll(tree, n => n.type === 'button')[0].props.onClick()
   tree = renderNotice()
   const emptyDialogText = collectText(findAll(tree, n => n.props?.role === 'dialog')[0]).join(' ')
-  assert.ok(emptyDialogText.includes('发出首条消息后显示实时覆盖详情'))
+  assert.ok(emptyDialogText.includes('发出首条消息后显示实时诊断详情'))
 
   env.React.__unmount(instance)
   env.disposeEffects()
   assert.equal(statusStream.closed, true)
+})
+
+test('NativeStatusNotice reports model metadata in both languages without retrying or changing the route', async () => {
+  const model = 'gemini-4-carbon'
+  const other = '3.1-flash-lite-05-2026'
+  const provider = 'google'
+  const env = await loadClient({
+    trackSubscriptions: true,
+    configValue: { routes: {} },
+    directoryCurrent: { provider, model },
+    directoryGroups: [{ id: provider, name: 'Google', models: [{ id: model, name: 'Gemini 4 Carbon' }] }],
+  })
+  assert.ok(![...env.slots.values()].some(({ meta }) => meta.name.startsWith('conversation.input.')))
+  const notice = env.slots.get('conversation.composer.dock:dsh-gemini-native-notice')
+  const instance = createInstance()
+  const sessionId = 'response-model'
+  const render = (t = env.t) => {
+    env.React.__beginRender(instance)
+    try {
+      const tree = renderTree(notice.render({
+        sessionId, ...notice.meta.inject(sessionId), t,
+        useProjection: () => undefined, // New chat: use modelDirectories, not a saved selection.
+      }))
+      const pill = findAll(tree, node => node.props?.className === 'dsh-gn-dock-pill')[0]
+      return {
+        pill,
+        text: collectText(tree).join(' '),
+        alerts: findAll(tree, node => node.props?.role === 'alert'),
+        messages: findAll(tree, node => node.props?.role === 'status').map(node => collectText(node).join('')),
+        details: collectText(findAll(tree, node => node.type === 'dl')).join(' '),
+        dots: findAll(tree, node => node.props?.className === 'dsh-gn-dock-warn-dot').length,
+      }
+    } finally { env.React.__endRender(); env.React.__flushEffects(instance) }
+  }
+  render().pill.props.onClick()
+  assert.doesNotMatch(render().text, /回执型号/u)
+  assert.equal(env.eventSources.length, 1)
+  const [stream] = env.eventSources
+  const emit = (responseModel, overrides) => stream.emit({ transport: { provider, model, responseModel, ...overrides } })
+  const report = (status, first, last = first) => ({ status, first, last })
+  const checkWarning = (view, message) => {
+    assert.equal(view.dots, 1)
+    assert.match(view.pill.props['aria-label'], /告警|Warning/u)
+    assert.equal(view.alerts.length, 0, 'model reports are not interrupting alerts')
+    assert.equal(view.messages.length, 1)
+    assert.match(view.messages[0], message)
+    assert.doesNotMatch(view.text, /降级|权重|重试|downgrad|weights|retry/iu)
+  }
+
+  emit(report('match', model))
+  const matched = render()
+  assert.equal(matched.dots, 0)
+  assert.match(matched.text, /Google \/ Gemini 4 Carbon.*请求型号 gemini-4-carbon 回执型号 与请求一致/u)
+  assert.equal(matched.text.split(model).length, 2, 'a matching ID only appears once')
+  assert.match(render(env.tEn).text, /Requested model gemini-4-carbon Reported model Matches the request/u)
+
+  emit(report('mismatch', other))
+  const checkCollapsed = (zh, en) => {
+    render().pill.props.onClick()
+    for (const [t, label] of [[env.t, zh], [env.tEn, en]]) {
+      const view = render(t)
+      assert.equal(view.dots, 1)
+      assert.equal(view.pill.props['aria-expanded'], false)
+      assert.equal(view.pill.props['aria-live'], undefined)
+      assert.equal(view.pill.props.role, undefined)
+      assert.ok(view.pill.props['aria-label'].includes(label))
+      assert.ok(view.text.includes(label))
+      assert.equal(view.alerts.length, 0)
+    }
+    render().pill.props.onClick()
+  }
+  checkCollapsed('型号不符', 'Model mismatch')
+  const mismatch = render()
+  checkWarning(mismatch, /回执型号与请求不同/u)
+  checkWarning(render(env.tEn), /reported model differs from the requested model/u)
+  assert.match(mismatch.text, /请求型号 gemini-4-carbon 回执型号 3\.1-flash-lite-05-2026/u)
+  assert.equal(mismatch.text.split(other).length, 2, 'stable first and last should not be printed twice')
+
+  emit(report('changed', model, other))
+  checkCollapsed('型号变化', 'Model changed')
+  const changed = render()
+  checkWarning(changed, /同一次响应中的回执型号发生了变化/u)
+  checkWarning(render(env.tEn), /reported model changed during this response/u)
+  assert.ok(changed.text.includes(`请求型号 → ${other}`))
+  emit(report('changed', 'gemini-4-neon', other))
+  assert.ok(render().text.includes(`gemini-4-neon → ${other}`))
+  emit(report('changed', model))
+  const restored = render()
+  checkWarning(restored, /中途发生变化.*恢复为初始型号/u)
+  checkWarning(render(env.tEn), /returned to its initial value/u)
+  assert.match(restored.text, /首末均为请求型号/u)
+  assert.doesNotMatch(restored.text, /与请求一致|→/u)
+
+  emit(report('unknown', 'relay-alias'))
+  assert.equal(render().dots, 0)
+  assert.match(render().text, /relay-alias 暂无法核对型号/u)
+  assert.match(render(env.tEn).text, /relay-alias Match unverified/u)
+  for (const missing of [null, undefined, { status: 'match' }, report('mismatch', ''), report('match', model, null)]) {
+    emit(missing)
+    const view = render()
+    assert.equal(view.dots, 0)
+    assert.match(view.text, /暂无型号回执/u)
+    assert.doesNotMatch(view.text, /与请求一致|relay-alias/u)
+    assert.match(render(env.tEn).text, /No model information available/u)
+  }
+
+  const longId = `relay/${'long-alias-'.repeat(9)}gemini-4-carbon`
+  env.setDirectoryCurrent({ provider, model: longId })
+  for (const status of ['changed', 'mismatch']) {
+    emit(report(status, status === 'changed' ? longId : other, other), { model: longId })
+    const view = render()
+    assert.ok(view.details.includes(`请求型号 ${longId}`), 'full ID is readable outside the truncated header')
+    assert.equal(view.text.split(longId).length, 2, 'do not repeat the full ID in the header')
+  }
+  env.setDirectoryCurrent({ provider, model })
+
+  // Search-only requests are monitored. Localization alone must not resurrect an old warning.
+  env.setConfig({ routes: { google: { nativeHistory: false, googleSearch: true } } })
+  emit(report('mismatch', other))
+  assert.equal(render().dots, 1)
+  env.setConfig({ routes: { google: { nativeHistory: false, localizePrompt: true } } })
+  assert.equal(render().dots, 0)
+  assert.doesNotMatch(render().text, /回执型号|flash-lite/u)
+  env.setConfig({ routes: {} })
+  for (const overrides of [{ model: 'gemini-4-neon' }, { provider: 'other' }]) {
+    emit(report('mismatch', other), overrides)
+    assert.equal(render().dots, 0)
+    assert.doesNotMatch(render().text, /回执型号|flash-lite/u)
+  }
+  emit(report('mismatch', other))
+  env.setDirectoryCurrent({ provider })
+  assert.equal(render().dots, 0, 'an unresolved model must never act as a wildcard')
+  env.setDirectoryCurrent({ provider, model })
+  emit(null)
+  assert.equal(render().dots, 0, 'a new request clears the previous warning')
+  emit(report('mismatch', other))
+  stream.onerror()
+  assert.equal(render().dots, 0, 'disconnect clears stale telemetry')
+  assert.equal(env.fetchCalls.length, 0)
+  assert.equal(env.mutations.length, 0)
+  env.React.__unmount(instance)
+  env.disposeEffects()
 })
 
 test('NativeStatusNotice offers family replay for validated exact-model candidates and handles cross-model HTTP 400 in place', async () => {
@@ -1274,284 +1382,4 @@ test('LiveSearchActivity uses compact dock pill classes and GoogleSearchCard ren
   assert.deepEqual(summaryMark, mark)
 
   env.disposeEffects()
-})
-
-test('conversation.input.model.options and conversation.input.right xhigh visibility across Gemini routes, models, efforts, and fallback store', async () => {
-  const env = await loadClient({
-    modelsValue: {
-      providers: {
-        'my-gemini': {
-          api: 'google-generative-ai',
-          baseURL: 'https://relay.test/v1beta',
-          models: [{ id: 'gemini-4-neon' }, { id: 'gemini-4-hydrogen' }, { id: 'gemini-4-argon' }],
-        },
-        'my-openai': {
-          api: 'openai-completions',
-          baseURL: 'https://openai.test/v1',
-          models: [{ id: 'gemini-4-neon' }, { id: 'gpt-5' }],
-        },
-      },
-    },
-    directoryCurrent: { provider: 'google', model: 'gemini-4-neon' },
-    subagentSessions: new Set(['sub-addressed']),
-  })
-
-  const optionSlot = env.slots.get('conversation.input.model.options:dsh-gemini-native-xhigh')
-  assert.ok(optionSlot, 'xhigh option should be registered under conversation.input.model.options')
-  assert.equal(optionSlot.meta.order, -10)
-  assert.equal(optionSlot.meta.locale, 'dshGeminiNative')
-
-  const chipSlot = env.slots.get('conversation.input.right:dsh-gemini-native-xhigh')
-  assert.ok(chipSlot, 'xhigh active chip should be registered under conversation.input.right')
-  assert.equal(chipSlot.meta.order, 100)
-  assert.equal(chipSlot.meta.locale, 'dshGeminiNative')
-
-  const renderSlotFor = (slot, { sessionId = 'sess-1', selection, includeStore = true, sessionSnap, sessionsState, locked = false }) => {
-    const injected = includeStore ? slot.meta.inject(sessionId) : {}
-    return renderTree(slot.render({
-      sessionId,
-      locked,
-      useProjection: (_key, select) => select(selection ? { next: selection } : undefined),
-      useSession: select => select(sessionSnap),
-      useSessions: select => select(sessionsState),
-      t: env.t,
-      ...injected,
-    }))
-  }
-
-  // Model menu option renders switch for Gemini API + Neon/Hydrogen regardless of native effort,
-  // while the toolbar active chip stays hidden (null) when XHigh is off.
-  for (const selection of [
-    { provider: 'google', model: 'gemini-4-neon', reasoningEffort: 'low' },
-    { provider: 'google', model: 'gemini-4-neon', reasoningEffort: 'medium' },
-    { provider: 'google', model: 'gemini-4-neon', reasoningEffort: 'high' },
-    { provider: 'google', model: 'gemini-4-neon' },
-    { provider: 'google', model: 'models/gemini-4-neon-preview', reasoningEffort: 'low' },
-    { provider: 'my-gemini', model: 'gemini-4-hydrogen', reasoningEffort: 'medium' },
-    { provider: 'my-gemini', model: 'gemini-4-hydrogen@2026', reasoningEffort: 'high' },
-    { provider: 'my-gemini', model: 'gemini-4-hydrogen' },
-  ]) {
-    const optionTree = renderSlotFor(optionSlot, { selection })
-    assert.ok(optionTree !== null, `expected model option to render for ${JSON.stringify(selection)}`)
-    assert.equal(optionTree.props.className, 'dsh-gn-model-opt-row')
-    const sw = findAll(optionTree, node => node.type === 'button' && node.props.role === 'switch')[0]
-    assert.ok(sw, 'model option must render a role="switch" button')
-    assert.equal(sw.props['aria-checked'], false)
-    assert.equal(sw.props.className, 'dsh-gn-model-opt-switch')
-    assert.equal(collectText(optionTree).join(''), 'XHigh 推理覆盖')
-
-    assert.equal(renderSlotFor(chipSlot, { selection }), null, 'toolbar chip must stay hidden when XHigh is off')
-  }
-
-  // Falls back to modelStore.current when modelSelection projection is empty (new chat default).
-  const fallbackOption = renderSlotFor(optionSlot, { selection: undefined })
-  assert.ok(fallbackOption !== null && findAll(fallbackOption, n => n.props?.role === 'switch').length === 1)
-  assert.equal(renderSlotFor(chipSlot, { selection: undefined }), null)
-
-  // Hidden for non-Neon/Hydrogen models, non-Gemini routes, and missing sessionId.
-  for (const selection of [
-    { provider: 'google', model: 'gemini-4-argon', reasoningEffort: 'high' },
-    { provider: 'google', model: 'gemini-4-carbon', reasoningEffort: 'high' },
-    { provider: 'google', model: 'gemini-4-neonx', reasoningEffort: 'high' },
-    { provider: 'my-gemini', model: 'gemini-4-argon' },
-    { provider: 'my-openai', model: 'gemini-4-neon', reasoningEffort: 'high' },
-    { provider: 'my-openai', model: 'gemini-4-hydrogen' },
-  ]) {
-    assert.equal(renderSlotFor(optionSlot, { selection }), null, `expected null for ${JSON.stringify(selection)}`)
-    assert.equal(renderSlotFor(chipSlot, { selection }), null)
-  }
-  assert.equal(renderSlotFor(optionSlot, { sessionId: '', selection: { provider: 'google', model: 'gemini-4-neon' } }), null)
-  assert.equal(renderSlotFor(chipSlot, { sessionId: '', selection: { provider: 'google', model: 'gemini-4-neon' } }), null)
-
-  // Hidden wherever the model selector itself is hidden (addressed/snapshot/listed subagent sessions).
-  const neon = { provider: 'google', model: 'gemini-4-neon', reasoningEffort: 'high' }
-  assert.equal(renderSlotFor(optionSlot, { sessionId: 'sub-addressed', selection: neon }), null)
-  assert.equal(renderSlotFor(optionSlot, { selection: neon, sessionSnap: { subagent: { address: { mode: 'continuable' } } } }), null)
-  assert.equal(renderSlotFor(optionSlot, { selection: neon, sessionsState: { byId: { 'sess-1': { origin: 'subagent' } } } }), null)
-  assert.equal(renderSlotFor(chipSlot, { sessionId: 'sub-addressed', selection: neon }), null)
-  assert.equal(renderSlotFor(chipSlot, { selection: neon, sessionSnap: { subagent: { address: { mode: 'continuable' } } } }), null)
-  assert.equal(renderSlotFor(chipSlot, { selection: neon, sessionsState: { byId: { 'sess-1': { origin: 'subagent' } } } }), null)
-
-  // Disabled when the session is removed or when ModelSelect passes locked=true.
-  const removedOpt = renderSlotFor(optionSlot, { selection: neon, sessionSnap: { subagent: null, removed: true } })
-  assert.equal(findAll(removedOpt, n => n.props?.role === 'switch')[0].props.disabled, true)
-  const lockedOpt = renderSlotFor(optionSlot, { selection: neon, locked: true })
-  assert.equal(findAll(lockedOpt, n => n.props?.role === 'switch')[0].props.disabled, true)
-
-  // When models form is not ready, allow built-in google only and reject non-google routes.
-  env.setModelsStatus('loading')
-  assert.ok(renderSlotFor(optionSlot, { selection: { provider: 'google', model: 'gemini-4-neon' } }) !== null)
-  assert.equal(renderSlotFor(optionSlot, { selection: { provider: 'my-openai', model: 'gemini-4-neon' } }), null)
-  assert.equal(renderSlotFor(optionSlot, { selection: { provider: 'my-gemini', model: 'gemini-4-neon' } }), null)
-})
-
-test('XHighModelOption switch and XHighActiveChip share SSE sync, render PlanChip-aligned active chip only when ON, handle failures/busy, and clean up EventSource', async () => {
-  let pendingResolve = null
-  let failNext = false
-  const env = await loadClient({
-    trackSubscriptions: true,
-    modelsValue: {
-      providers: {
-        'my-gemini': {
-          api: 'google-generative-ai',
-          baseURL: 'https://relay.test/v1beta',
-          models: [{ id: 'gemini-4-neon' }],
-        },
-      },
-    },
-    fetchImpl: async (_url, options) => {
-      if (failNext) {
-        failNext = false
-        throw new Error('network error')
-      }
-      const body = JSON.parse(options.body)
-      if (pendingResolve) {
-        await new Promise(resolve => { pendingResolve = resolve })
-      }
-      return {
-        ok: true,
-        status: 200,
-        async json() { return { enabled: body.enabled === true } },
-      }
-    },
-  })
-
-  const optionSlot = env.slots.get('conversation.input.model.options:dsh-gemini-native-xhigh')
-  const chipSlot = env.slots.get('conversation.input.right:dsh-gemini-native-xhigh')
-  const optionInst = createInstance()
-  const chipInst = createInstance()
-  const modelSelectionChanges = []
-  const reportedFailures = []
-  const injectedOption = optionSlot.meta.inject('sess-xhigh')
-  const injectedChip = chipSlot.meta.inject('sess-xhigh')
-
-  const renderOption = () => {
-    env.React.__beginRender(optionInst)
-    try {
-      return renderTree(optionSlot.render({
-        sessionId: 'sess-xhigh',
-        locked: false,
-        reportFailure: msg => reportedFailures.push(msg),
-        useProjection: (key, select) => {
-          assert.equal(key, 'modelSelection')
-          return select({ next: { provider: 'my-gemini', model: 'gemini-4-neon', reasoningEffort: 'low' } })
-        },
-        setModelSelection: () => { modelSelectionChanges.push('called') },
-        t: env.t,
-        ...injectedOption,
-      }))
-    } finally {
-      env.React.__endRender()
-    }
-  }
-
-  const renderChip = () => {
-    env.React.__beginRender(chipInst)
-    try {
-      return renderTree(chipSlot.render({
-        sessionId: 'sess-xhigh',
-        useProjection: (key, select) => {
-          assert.equal(key, 'modelSelection')
-          return select({ next: { provider: 'my-gemini', model: 'gemini-4-neon', reasoningEffort: 'low' } })
-        },
-        t: env.t,
-        ...injectedChip,
-      }))
-    } finally {
-      env.React.__endRender()
-    }
-  }
-
-  // Initial render: both subscribe to ONE shared SSE stream; chip returns null while off, option shows unchecked switch.
-  let optRow = renderOption()
-  let sw = findAll(optRow, n => n.type === 'button' && n.props.role === 'switch')[0]
-  assert.equal(sw.props['aria-checked'], false)
-  assert.equal(sw.props.title, '在当前会话将推理等级覆盖为 XHigh（Neon / Hydrogen），不改变原生档位')
-  assert.equal(renderChip(), null)
-  assert.equal(env.eventSources.length, 1)
-  assert.equal(env.eventSources[0].url, 'http://localhost/api/dsh-gemini-native/xhigh?sessionId=sess-xhigh')
-
-  // Clicking switch sends POST {sessionId, enabled: true}; both switch and toolbar chip update synchronously.
-  await sw.props.onClick()
-  assert.equal(env.fetchCalls.length, 1)
-  assert.equal(env.fetchCalls[0].url, 'http://localhost/api/dsh-gemini-native/xhigh')
-  assert.equal(env.fetchCalls[0].options.method, 'POST')
-  assert.deepEqual(JSON.parse(JSON.stringify(env.fetchCalls[0].options.headers)), { 'Content-Type': 'application/json' })
-  assert.deepEqual(JSON.parse(env.fetchCalls[0].options.body), { sessionId: 'sess-xhigh', enabled: true })
-  assert.equal(env.mutations.length, 0)
-  assert.equal(modelSelectionChanges.length, 0)
-
-  optRow = renderOption()
-  sw = findAll(optRow, n => n.type === 'button' && n.props.role === 'switch')[0]
-  assert.equal(sw.props['aria-checked'], true)
-
-  let chipWrap = renderChip()
-  assert.ok(chipWrap !== null && chipWrap.props.className === 'dsh-gn-xhigh-wrap')
-  assert.equal(findAll(chipWrap, n => n.props?.role === 'status').length, 0)
-  let chip = findAll(chipWrap, n => n.type === 'button' && n.props.className === 'dsh-gn-xhigh')[0]
-  assert.ok(chip)
-  assert.equal(chip.props.style, undefined)
-  assert.equal(chip.props.title, '当前会话已开启 XHigh 覆盖 — 点击关闭')
-  assert.deepEqual(collectText(chip), ['XHigh'])
-  const svgs = findAll(chip, n => n.type === 'svg')
-  assert.equal(svgs.length, 2, 'active chip renders rest GeminiMark and hover CloseCircleFillIcon')
-  assert.equal(svgs[0].props.className, 'dsh-gn-xhigh-rest-glyph')
-  assert.equal(svgs[0].props.strokeWidth, 1.6)
-  assert.equal(svgs[1].props.className, 'dsh-gn-xhigh-hover-glyph')
-
-  // onMouseDown on chip prevents stealing composer input focus.
-  let prevented = false
-  chip.props.onMouseDown({ preventDefault() { prevented = true } })
-  assert.equal(prevented, true)
-
-  // Clicking active chip when POST fails renders inline status error beside chip while preserving ON state.
-  failNext = true
-  await chip.props.onClick()
-  chipWrap = renderChip()
-  const errEl = findAll(chipWrap, n => n.props?.className === 'dsh-gn-xhigh-error' && n.props?.role === 'status')[0]
-  assert.ok(errEl, 'failed exit click must display inline status feedback')
-  assert.equal(collectText(errEl).join(''), '未能切换 XHigh 推理覆盖，请重试。')
-  chip = findAll(chipWrap, n => n.type === 'button' && n.props.className === 'dsh-gn-xhigh')[0]
-
-  // Clicking active chip turns XHigh off -> unmounts chip back to null and unchecks switch.
-  pendingResolve = () => {}
-  const firstClick = chip.props.onClick()
-  const secondClick = chip.props.onClick()
-  assert.equal(env.fetchCalls.length, 3, 'second click while busy must be ignored')
-  assert.deepEqual(JSON.parse(env.fetchCalls[2].options.body), { sessionId: 'sess-xhigh', enabled: false })
-  pendingResolve()
-  pendingResolve = null
-  await Promise.all([firstClick, secondClick])
-
-  assert.equal(renderChip(), null)
-  optRow = renderOption()
-  sw = findAll(optRow, n => n.type === 'button' && n.props.role === 'switch')[0]
-  assert.equal(sw.props['aria-checked'], false)
-
-  // SSE push {"enabled":true} / {"enabled":false} notifies both subscribers and updates UI.
-  env.eventSources[0].emit({ enabled: true })
-  assert.ok(optionInst.notified >= 1)
-  assert.ok(chipInst.notified >= 1)
-  assert.ok(renderChip() !== null)
-  env.eventSources[0].emit({ enabled: false })
-  assert.equal(renderChip(), null)
-
-  // POST network failure from option reports failure via reportFailure without throwing or changing state.
-  failNext = true
-  optRow = renderOption()
-  sw = findAll(optRow, n => n.type === 'button' && n.props.role === 'switch')[0]
-  await sw.props.onClick()
-  assert.deepEqual(reportedFailures, ['未能切换 XHigh 推理覆盖，请重试。'])
-  optRow = renderOption()
-  assert.equal(findAll(optRow, n => n.props?.role === 'switch')[0].props['aria-checked'], false)
-  assert.equal(renderChip(), null)
-  assert.equal(env.mutations.length, 0)
-  assert.equal(modelSelectionChanges.length, 0)
-
-  // Disposing plugin effects closes all EventSource streams cleanly.
-  assert.equal(env.eventSources[0].closed, false)
-  env.disposeEffects()
-  assert.equal(env.eventSources[0].closed, true)
-  assert.equal(env.eventSources[0].onmessage, null)
-  assert.equal(env.eventSources[0].onerror, null)
 })

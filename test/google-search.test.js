@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { mountSessionServices, openTestSession } from './dsh-runtime.js'
 import * as plugin from '../src/index.js'
 import { geminiTransport } from '../src/gemini-transport.js'
 import { attachNativeReplay, historyFingerprint, makeNativeReplayData, normalizeEndpoint, routeIdentity } from '../src/generate-content.js'
@@ -38,7 +39,7 @@ function transportFixture(t) {
     logger: { warn: message => warnings.push(message) },
     on: (event, fn) => handlers.set(event, fn),
     effect: start => { cleanup = start() },
-  }, { routes: { get: () => routes } }, plugin.routeConfigOf, undefined, undefined, undefined, provider => provider === 'mock')
+  }, { routes: { get: () => routes } }, plugin.routeConfigOf, undefined, undefined, provider => provider === 'mock')
 
   function run({ provider = 'mock', loop = true, purpose, input = generation, rawBody = JSON.stringify(baseBody), intact = false } = {}) {
     const headers = new Headers({ 'x-goog-api-key': 'synthetic', 'content-length': '1' })
@@ -146,7 +147,7 @@ test('disposal leaves a later fetch wrapper installed and disables the inner wra
   await f.run({ intact: true })
 })
 
-test('geminiTransport performs read-only prefix alignment for same-route compaction without recording, reporting, or XHigh', async t => {
+test('geminiTransport performs read-only prefix alignment for same-route compaction without recording, reporting, or overriding reasoning', async t => {
   const handlers = new Map()
   const original = globalThis.fetch
   const sentinelResponse = Symbol('raw-compaction-response')
@@ -168,7 +169,7 @@ test('geminiTransport performs read-only prefix alignment for same-route compact
   }, { routes: { get: () => routes } }, plugin.routeConfigOf, (sessionId) => {
     reports.push(sessionId)
     return () => {}
-  }, sessionId => sessionId === 'sess-1')
+  })
   t.after(() => cleanup?.())
 
   const normalizedURL = normalizeEndpoint(baseURL)
@@ -245,15 +246,15 @@ test('geminiTransport performs read-only prefix alignment for same-route compact
   }
   setSessionHeader({ config: { provider: 'mock', model } })
 
-  // 1. nativeHistory + googleSearch enabled (even with XHigh enabled on session):
-  // aligns contents, functionResponse.id, tools, toolConfig; read-only (no replayState, no reportFor, no SSE wrap, no XHIGH).
+  // 1. nativeHistory + googleSearch enabled:
+  // aligns contents, functionResponse.id, tools, toolConfig; read-only (no replayState, no reportFor, no SSE wrap, no reasoning override).
   const aligned = await invoke()
   assert.strictEqual(aligned.returnedResponse, sentinelResponse, 'compaction must not wrap response for SSE observation')
   assert.deepEqual(aligned.body.contents[1], { role: 'model', parts: nativeParts })
   assert.equal(aligned.body.contents[2].parts[0].functionResponse.id, 'wire-read-1')
   assert.deepEqual(aligned.body.tools, [{ functionDeclarations: [declaration] }, { googleSearch: {} }])
   assert.equal(aligned.body.toolConfig.includeServerSideToolInvocations, true)
-  assert.equal(aligned.body.generationConfig, undefined, 'compaction must never inject XHIGH')
+  assert.equal(aligned.body.generationConfig, undefined, 'compaction must not inject reasoning settings')
   assert.equal(aligned.chunks.at(-1).replayState, undefined, 'compaction must not attach native replayState')
   assert.equal(reports.length, 0, 'compaction must not call reportFor')
 
@@ -263,7 +264,7 @@ test('geminiTransport performs read-only prefix alignment for same-route compact
   assert.equal(mirror.chunks.at(-1).replayState, undefined)
   assert.equal(reports.length, 0)
 
-  // 2. googleSearch only (nativeHistory: false) with XHigh enabled: aligns tools/toolConfig only, read-only.
+  // 2. googleSearch only (nativeHistory: false): aligns tools/toolConfig only, read-only.
   routes = { mock: { localizePrompt: false, nativeHistory: false, googleSearch: true } }
   const searchOnly = await invoke()
   assert.strictEqual(searchOnly.returnedResponse, sentinelResponse, 'search-only compaction must not observe response')
@@ -309,14 +310,17 @@ test('installed DSH: Loader, per-provider transport scoping, SDK payload, activi
   const llmUrl = pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
   await writeFile(configPath, JSON.stringify([{ id: 'llm', name: llmUrl }]))
   const ctx = new Context()
-  const system = ctx.plugin(SystemPrompt)
+  const fibers = []
   const configUrl = pathToFileURL(configPath).href
   const loader = ctx.plugin(class extends Loader { commit() {} }, { baseUrl: configUrl })
   t.after(async () => {
     await loader.dispose()
-    await system.dispose()
+    for (const fiber of fibers.reverse()) await fiber.dispose()
     await rm(fixture, { recursive: true, force: true })
   })
+  await mountSessionServices(ctx, fibers)
+  const system = ctx.plugin(SystemPrompt)
+  fibers.push(system)
   await system
   await loader
   ctx.loader.builtins.include = Include
@@ -416,13 +420,20 @@ test('installed DSH: Loader, per-provider transport scoping, SDK payload, activi
     try { return JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6)) }
     finally { await reader.cancel() }
   }
-  const agent = { id: 'offline' }
-  const attemptId = 'offline:1'
-  ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', attemptId, turn: 5, step: 2 } })
-  assert.deepEqual(await activities(), { liveTurn: null, cards: [] })
-  await invoke('reported-search')
-  ctx.emit('agent/assistant-stream', { agent, frame: { type: 'end', attemptId } })
-  ctx.emit('session/event', { id: agent.id }, { type: 'turn/end', data: { turn: 5 } })
+  const { session, close } = await openTestSession(ctx, 'offline')
+  try {
+    session.append('turn/start', { turn: 5 })
+    const agent = { id: session.id, session }
+    const attemptId = 'offline:1'
+    ctx.emit('agent/assistant-stream', { agent, frame: { type: 'start', attemptId, turn: 5, step: 2 } })
+    assert.deepEqual(await activities(), { liveTurn: null, cards: [] })
+    await invoke('reported-search')
+    ctx.emit('agent/assistant-stream', { agent, frame: { type: 'end', attemptId } })
+    assert.equal((await activities()).liveTurn, 5)
+    session.append('turn/end', { turn: 5, reason: { kind: 'completed' } })
+  } finally {
+    await close()
+  }
   assert.deepEqual(await activities(), { liveTurn: null, cards: [{
     id: '5:2:offline:1', turn: 5, step: 2, status: 'completed', queries: ['offline Google query'], sources: [],
   }] })

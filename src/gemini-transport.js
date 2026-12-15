@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { collectGoogleSearchEvidence, observeGoogleSearchResponse, observeSseResponse } from './google-search-sse.js'
+import { collectGoogleSearchEvidence, observeSseResponse } from './google-search-sse.js'
 import {
   applyGoogleSearchTools, attachNativeReplay, isGemini4FamilyModel, isObject, makeNativeReplayData,
   normalizeEndpoint, patchGenerateContentBody, responseFrame, routeIdentity,
 } from './generate-content.js'
-import { applyXHighThinking, supportsXHighModel } from './xhigh.js'
+import { observeResponseModel } from './response-model.js'
 
 const nativeFrameLimit = 1024 * 1024
 const replayLimit = 2 * 1024 * 1024
@@ -92,8 +92,6 @@ function buildOutboundTelemetry(state, finalBody, historyStats, status = 'ok') {
       : localToolCount > 0 ? 'mixed' : 'search-only'
   const rawThinkingLevel = finalBody?.generationConfig?.thinkingConfig?.thinkingLevel
   const thinkingLevel = typeof rawThinkingLevel === 'string' && rawThinkingLevel.length > 0 ? rawThinkingLevel : null
-  const xhighRequested = state.xhigh === true
-  const xhighApplied = xhighRequested && thinkingLevel === 'XHIGH'
   const currentModelHistoryTurns = countCurrentModelHistoryTurns(state, historyStats)
   return {
     provider: state.provider,
@@ -110,8 +108,7 @@ function buildOutboundTelemetry(state, finalBody, historyStats, status = 'ok') {
     searchInjected,
     searchMode,
     localToolCount,
-    xhighRequested,
-    xhighApplied,
+    responseModel: null,
     thinkingLevel,
     recordedBytes: null,
     recordedFrames: null,
@@ -203,7 +200,7 @@ function loopRequestPredicate(ctx) {
   }
 }
 
-export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEnabled, recordTransport, isGeminiRoute) {
+export function geminiTransport(ctx, config, routeConfigOf, reportFor, recordTransport, isGeminiRoute) {
   const scope = new AsyncLocalStorage()
   const latestOutbound = new Map()
   let active = true
@@ -230,7 +227,7 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
     latestOutbound.delete(sessionId)
     // A new main request may bypass the fetch hook (e.g. native history was
     // turned off). Clear old experimental actions even without fresh wire stats.
-    if (previous.crossModelHttp400 || previous.crossModelCandidateTurns > 0) report(sessionId, null)
+    if (previous.responseModel || previous.crossModelHttp400 || previous.crossModelCandidateTurns > 0) report(sessionId, null)
   }
 
   function publishOutbound(state, snapshot) {
@@ -279,16 +276,16 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
       history = patchGenerateContentBody(body, state.request, route)
     }
     const patched = history ?? applyGoogleSearchTools(body, state.googleSearch)
-    const thinking = applyXHighThinking(patched.body, state.xhigh)
-    return { body: thinking.body, changed: patched.changed || thinking.changed, route, history }
+    return { body: patched.body, changed: patched.changed, route, history }
   }
 
   function captureResponse(state, response, plan, reportSearch, telemetry) {
-    const capture = {
+    const capture = plan.history ? {
       route: plan.route, prefix: plan.history.prefix, frames: [], savedBytes: 0,
       overflow: false, invalid: false, attached: false,
-    }
+    } : null
     state.capture = capture
+    const observeModel = telemetry && observeResponseModel(state.model)
     const observeSearch = reportSearch ? collectGoogleSearchEvidence(reportSearch) : undefined
     return Promise.resolve(response).then(res => {
       if (res?.status === 400 && telemetry?.crossModelReplayedTurns > 0
@@ -301,7 +298,14 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
       }
       return observeSseResponse(res, payload => {
         observeSearch?.(payload)
-        if (capture.overflow) return
+        // Metadata can arrive on its own after the last candidate, or after
+        // replay overflow. Never store it in the replay envelope.
+        const responseModel = observeModel ? observeModel(payload) : undefined
+        if (responseModel !== undefined && isCurrentOutbound(state, telemetry) && recordsTelemetry(state)) {
+          telemetry = { ...telemetry, responseModel }
+          publishOutbound(state, telemetry)
+        }
+        if (!capture || capture.overflow) return
         const frame = responseFrame(payload)
         if (!frame) return
         capture.savedBytes += Buffer.byteLength(JSON.stringify(frame))
@@ -311,7 +315,7 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
         } else {
           capture.frames.push(frame)
         }
-      }, { frameLimit: nativeFrameLimit, invalid: () => { capture.invalid = true } })
+      }, capture ? { frameLimit: nativeFrameLimit, invalid: () => { capture.invalid = true } } : undefined)
     })
   }
 
@@ -337,10 +341,8 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
       if (state.readOnly) return response
       const reportSearch = plan.history || (state.googleSearch && hasSearchTool(plan.body.tools))
         ? reportFor?.(state.sessionId) : undefined
-      if (plan.history) return captureResponse(state, response, plan, reportSearch, telemetry)
-      return reportSearch ? Promise.resolve(response).then(res => {
-        try { return observeGoogleSearchResponse(res, reportSearch) } catch { return res }
-      }) : response
+      if (!plan.history && !reportSearch && !telemetry) return response
+      return captureResponse(state, response, plan, reportSearch, telemetry)
     }
     try { globalThis.fetch = fetchWithGeminiNative } catch {
       warnOnce('this Host does not allow wrapping fetch; Gemini native transport features remain inactive.')
@@ -355,8 +357,7 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
     const eligible = hasSession && isGeminiRoute?.(request.provider) !== false
     if (hasSession && request.purpose === undefined) {
       const routeCfg = eligible ? routeConfigOf(config.routes.get(), request.provider) : undefined
-      const xhigh = eligible && isXHighEnabled?.(request.sessionId) === true && supportsXHighModel(request.model)
-      const intercept = routeCfg?.nativeHistory || routeCfg?.googleSearch || xhigh
+      const intercept = routeCfg?.nativeHistory || routeCfg?.googleSearch
       if (intercept || latestOutbound.has(request.sessionId)) {
         // Use the mounted LLM module's identity predicate, not a second import
         // whose marker WeakSet might belong to a different module generation.
@@ -372,7 +373,6 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
             gemini4FamilyReplay: routeCfg.nativeHistory && routeCfg.gemini4FamilyReplay === true
               && isGemini4FamilyModel(request.model),
             googleSearch: routeCfg.googleSearch,
-            xhigh,
             provider: request.provider,
             model: request.model,
             sessionId: request.sessionId,
@@ -395,7 +395,6 @@ export function geminiTransport(ctx, config, routeConfigOf, reportFor, isXHighEn
           // https://github.com/router-for-me/CLIProxyAPI/issues/7484
           gemini4FamilyReplay: false,
           googleSearch: routeCfg.googleSearch,
-          xhigh: false,
           provider: request.provider,
           model: request.model,
           sessionId: request.sessionId,

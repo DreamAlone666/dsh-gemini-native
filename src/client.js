@@ -31,7 +31,7 @@ window.__ModuleLoader__.load({
       saveConflict: 'Settings changed elsewhere. Please retry.',
       pageIntro: 'Configure native history replay, Google Search, and system prompt localization on each Gemini API provider card in Settings → Models.',
       showStatusNotice: 'Show Gemini Native status below the composer',
-      showStatusNoticeHelp: 'Shows the active options and confirms when a request uses the localized prompt. Hiding this notice does not turn off any feature.',
+      showStatusNoticeHelp: 'Click the status below the composer for live diagnostics. Model reports require native history replay or Google Search. Turning off live diagnostics leaves replay, search, and prompt localization unchanged.',
       activeRoutesHeading: 'Provider overrides',
       activeRoutesEmpty: 'No overrides. Native history is on for Gemini API providers by default. Open Settings → Models to change a provider’s options.',
       routeStaleTag: 'Not currently a Gemini API provider',
@@ -52,12 +52,16 @@ window.__ModuleLoader__.load({
       activitySourceCount: 'Sources',
       activitySources: 'Sources',
       activitySourceFallback: 'Web source',
-      xhighLabel: 'XHigh',
-      xhighOptionLabel: 'XHigh effort override',
-      xhighOptionTitle: 'Override reasoning level to XHigh for this session (Neon / Hydrogen) without changing the native effort setting',
-      xhighOnTitle: 'XHigh override is active for this session — click to turn off',
-      xhighToggleFailed: 'Could not update XHigh effort override. Please try again.',
       diagWarningBadge: 'Warning',
+      diagRequestedModel: 'Requested model',
+      diagResponseModel: 'Reported model',
+      diagModelMatch: 'Matches the request',
+      diagModelRestored: 'First and last match the request',
+      diagModelUnknown: 'Match unverified',
+      diagModelMissing: 'No model information available',
+      diagWarnModelMismatch: 'The reported model differs from the requested model. Check the provider and review the result.',
+      diagWarnModelChanged: 'The reported model changed during this response. Review the result before relying on it.',
+      diagWarnModelRestored: 'The reported model changed during this response, then returned to its initial value. Please review the result.',
       diagWarnUrlMismatch: 'Could not match /v1beta request path (check provider baseURL).',
       diagWarnRecordOverflow: 'Last response exceeded the 2 MiB native recording limit and was not recorded.',
       diagWarnRecordInvalid: 'Last response SSE frames were invalid; skipped native recording.',
@@ -102,7 +106,9 @@ window.__ModuleLoader__.load({
       diagSearchDurableSummaryTpl: '{cards} runs · {queries} queries · {sources} sources',
       diagSearchSkippedValue: 'Skipped (toolConfig conflict)',
       diagSearchReady: 'Ready (awaiting call)',
-      diagEmptyHint: 'Send a message to view live override details.',
+      diagEmptyHint: 'Send a message to view live diagnostics.',
+      diagBadgeModelChanged: 'Model changed',
+      diagBadgeModelMismatch: 'Model mismatch',
     }
 
     const zh = {
@@ -128,7 +134,7 @@ window.__ModuleLoader__.load({
       saveConflict: '设置已在别处更改，请重试。',
       pageIntro: '各 Gemini API 供应商的「系统提示词汉化」「原生历史回放」与「Google 原生搜索」均已整合到「设置 → 模型」中对应供应商卡片内就地配置。',
       showStatusNotice: '在输入框下方显示 Gemini Native 状态',
-      showStatusNoticeHelp: '在输入框下方显示当前生效项；请求确认使用汉化后更新为已汉化。关闭提示不会关闭任何功能。',
+      showStatusNoticeHelp: '点击输入框下方的状态栏查看实时诊断。开启原生历史回放或 Google 搜索后，可查看型号回执。关闭实时诊断不影响回放、搜索和提示词汉化。',
       activeRoutesHeading: '供应商自定义选项',
       activeRoutesEmpty: '没有自定义选项。Gemini API 供应商默认启用原生回放，可在「设置 → 模型」中修改。',
       routeStaleTag: '当前非 Gemini API 供应商',
@@ -149,12 +155,16 @@ window.__ModuleLoader__.load({
       activitySourceCount: '来源',
       activitySources: '来源',
       activitySourceFallback: '网页来源',
-      xhighLabel: 'XHigh',
-      xhighOptionLabel: 'XHigh 推理覆盖',
-      xhighOptionTitle: '在当前会话将推理等级覆盖为 XHigh（Neon / Hydrogen），不改变原生档位',
-      xhighOnTitle: '当前会话已开启 XHigh 覆盖 — 点击关闭',
-      xhighToggleFailed: '未能切换 XHigh 推理覆盖，请重试。',
       diagWarningBadge: '告警',
+      diagRequestedModel: '请求型号',
+      diagResponseModel: '回执型号',
+      diagModelMatch: '与请求一致',
+      diagModelRestored: '首末均为请求型号',
+      diagModelUnknown: '暂无法核对型号',
+      diagModelMissing: '暂无型号回执',
+      diagWarnModelMismatch: '回执型号与请求不同，请核对供应商和响应结果。',
+      diagWarnModelChanged: '同一次响应中的回执型号发生了变化，请核对响应结果。',
+      diagWarnModelRestored: '回执型号在响应中途发生变化，随后恢复为初始型号。请核对响应结果。',
       diagWarnUrlMismatch: '未能匹配 /v1beta 请求路径（请检查供应商 baseURL）',
       diagWarnRecordOverflow: '最近响应超过 2 MiB 原生录制上限，未录制该响应',
       diagWarnRecordInvalid: '最近响应 SSE 帧异常，已跳过原生录制',
@@ -199,7 +209,9 @@ window.__ModuleLoader__.load({
       diagSearchDurableSummaryTpl: '本会话 {cards} 次 · {queries} 词 · {sources} 来源',
       diagSearchSkippedValue: '已跳过注入（toolConfig 冲突）',
       diagSearchReady: '已就绪（等待调用）',
-      diagEmptyHint: '发出首条消息后显示实时覆盖详情',
+      diagEmptyHint: '发出首条消息后显示实时诊断详情',
+      diagBadgeModelChanged: '型号变化',
+      diagBadgeModelMismatch: '型号不符',
     }
 
     const pluginStyles = `
@@ -262,6 +274,10 @@ button.dsh-gn-dock-pill:focus-visible {
   height: 5px;
   border-radius: 50%;
   background: var(--dsw-alias-state-warn-primary);
+  flex: none;
+}
+.dsh-gn-dock-model-warn {
+  color: var(--dsw-alias-state-warn-label);
   flex: none;
 }
 
@@ -430,152 +446,6 @@ button.dsh-gn-dock-pill:focus-visible {
   font-size: 11px;
   line-height: 16px;
   color: var(--dsw-alias-label-tertiary);
-}
-
-.dsh-gn-xhigh-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.dsh-gn-xhigh {
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 28px;
-  min-width: 34px;
-  padding: 0 8px;
-  border: none;
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: var(--dsw-alias-state-business-tertiary);
-  color: var(--dsw-alias-state-business-primary);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 20px;
-  white-space: nowrap;
-  flex-shrink: 0;
-  user-select: none;
-  cursor: pointer;
-  outline: none;
-  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
-}
-.dsh-gn-xhigh-error {
-  color: var(--dsw-alias-state-error-primary);
-  font-size: 12px;
-  line-height: 18px;
-  white-space: nowrap;
-}
-@media (hover: hover) {
-  .dsh-gn-xhigh:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--dsw-alias-state-business-tertiary), var(--dsw-alias-state-business-primary) 6%);
-  }
-}
-.dsh-gn-xhigh:focus-visible {
-  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-}
-.dsh-gn-xhigh:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-.dsh-gn-xhigh-glyph {
-  display: inline-flex;
-  flex: 0 0 auto;
-  width: 14px;
-  height: 14px;
-  color: currentColor;
-}
-.dsh-gn-xhigh-hover-glyph,
-.dsh-gn-xhigh:focus-visible .dsh-gn-xhigh-rest-glyph {
-  display: none;
-}
-@media (hover: hover) {
-  .dsh-gn-xhigh:hover:not(:disabled) .dsh-gn-xhigh-rest-glyph {
-    display: none;
-  }
-}
-.dsh-gn-xhigh:focus-visible .dsh-gn-xhigh-hover-glyph {
-  display: block;
-}
-@media (hover: hover) {
-  .dsh-gn-xhigh:hover:not(:disabled) .dsh-gn-xhigh-hover-glyph {
-    display: block;
-  }
-}
-
-.dsh-gn-model-opt-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 34px;
-  padding: 0 8px;
-  border-radius: var(--dsw-radius-md, 8px);
-  color: var(--dsw-alias-label-primary);
-  font-size: 13px;
-  line-height: 20px;
-}
-.dsh-gn-model-opt-label {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-}
-.dsh-gn-model-opt-switch {
-  box-sizing: border-box;
-  position: static;
-  flex: 0 0 auto;
-  width: 36px;
-  height: 20px;
-  padding: 2px;
-  border: 0;
-  border-radius: 999px;
-  corner-shape: round;
-  background: var(--dsw-alias-border-l3);
-  cursor: pointer;
-  outline: none;
-}
-.dsh-gn-model-opt-switch::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: var(--dsw-radius-md, 8px);
-}
-.dsh-gn-model-opt-switch[aria-checked="true"] {
-  background: var(--dsw-alias-brand-primary);
-}
-.dsh-gn-model-opt-switch:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-.dsh-gn-model-opt-switch:focus-visible {
-  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-offset: 2px;
-}
-.dsh-gn-model-opt-thumb {
-  display: block;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  corner-shape: round;
-  background: var(--dsw-alias-label-primary-foreground);
-  transition: transform 120ms ease;
-}
-.dsh-gn-model-opt-switch[aria-checked="false"] .dsh-gn-model-opt-thumb {
-  background: var(--dsw-alias-switch-thumb);
-}
-.dsh-gn-model-opt-switch[aria-checked="true"] .dsh-gn-model-opt-thumb {
-  transform: translateX(16px);
-}
-.dsh-gn-model-opt-row:has(.dsh-gn-model-opt-switch:focus-visible) {
-  background: var(--dsw-alias-interactive-bg-hover);
-}
-@media (hover: hover) {
-  .dsh-gn-model-opt-row:has(.dsh-gn-model-opt-switch:not(:disabled)):hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
 }
 
 .dsh-gn-search-root {
@@ -753,9 +623,7 @@ button.dsh-gn-dock-pill:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .dsh-gn-search-row,
   .dsh-gn-search-icon-idle,
-  .dsh-gn-search-chevron-hover,
-  .dsh-gn-xhigh,
-  .dsh-gn-model-opt-thumb {
+  .dsh-gn-search-chevron-hover {
     transition: none;
   }
 }
@@ -834,11 +702,7 @@ button.dsh-gn-dock-pill:focus-visible {
       return `${gb < 10 ? gb.toFixed(1) : Math.round(gb)}GB`
     }
 
-    function supportsXHighModel(model) {
-      return typeof model === 'string' && /^(?:models\/)?gemini-4-(?:neon|hydrogen)(?:$|[-.@])/iu.test(model)
-    }
-
-    // Mirror the Host allowlist exactly, not XHigh's permissive suffix matching.
+    // Mirror the Host allowlist exactly; variant IDs are not interchangeable.
     // Google documents returning the previous model's turns and signatures unchanged:
     // https://aistudio.google.com/docs/choosing-a-model.md?generate-content=true#pair-models
     // https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen.md#migrate-from-gemini-4-argon
@@ -878,12 +742,11 @@ button.dsh-gn-dock-pill:focus-visible {
     }
 
     // Monochrome companion to the bundle icon: centered star + upper-right cross sparkle.
-    function GeminiMark({ label, size = 14, strokeWidth = 1.6, className }) {
+    function GeminiMark({ label, size = 14, strokeWidth = 1.6 }) {
       const plusStroke = Number(Math.max(1.2, strokeWidth * 0.88).toFixed(2))
       return h('svg', {
         width: size, height: size, viewBox: '0 0 20 20', fill: 'none',
         stroke: 'currentColor', strokeWidth, strokeLinejoin: 'round',
-        className,
         role: label ? 'img' : undefined,
         'aria-label': label,
         'aria-hidden': label ? undefined : 'true',
@@ -899,18 +762,6 @@ button.dsh-gn-dock-pill:focus-visible {
         strokeWidth: plusStroke,
         strokeLinecap: 'round',
         strokeOpacity: 0.82,
-      }))
-    }
-
-    function CloseCircleFillIcon({ className }) {
-      return h('svg', {
-        width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
-        className, 'aria-hidden': 'true', focusable: 'false',
-      }, h('path', {
-        fillRule: 'evenodd',
-        clipRule: 'evenodd',
-        d: 'M15 8A7 7 0 1 1 1 8A7 7 0 1 1 15 8ZM6.409 10.652L5.348 9.591L6.939 8L5.348 6.409L6.409 5.348L8 6.939L9.591 5.348L10.652 6.409L9.061 8L10.652 9.591L9.591 10.652L8 9.061Z',
-        fill: 'currentColor',
       }))
     }
 
@@ -1321,6 +1172,25 @@ button.dsh-gn-dock-pill:focus-visible {
       return { open, setOpen, rootRef, panelRef, triggerRef, anchorName, supportsAnchor, fallbackPos }
     }
 
+    // The Host owns alias matching and sees intermediate frames that are not
+    // in the snapshot. Never infer a match (or a stable stream) from the IDs.
+    function responseModelOf(report) {
+      if (typeof report?.first !== 'string' || !report.first.trim()
+        || typeof report.last !== 'string' || !report.last.trim()) return null
+      return ['match', 'mismatch', 'changed', 'unknown'].includes(report.status) ? report : null
+    }
+
+    function modelWarningOf(report, t) {
+      if (report?.status === 'changed') return {
+        label: t('diagBadgeModelChanged'),
+        message: t(report.first === report.last ? 'diagWarnModelRestored' : 'diagWarnModelChanged'),
+      }
+      if (report?.status === 'mismatch') return {
+        label: t('diagBadgeModelMismatch'), message: t('diagWarnModelMismatch'),
+      }
+      return null
+    }
+
     function collectWarnings(transport, t) {
       if (!transport) return []
       const warnings = []
@@ -1331,8 +1201,32 @@ button.dsh-gn-dock-pill:focus-visible {
       return warnings
     }
 
-    function buildDiagnosticRows({ routeCfg, diag, activePrompt, activeTransport, t }) {
+    function buildDiagnosticRows({ routeCfg, diag, activePrompt, activeTransport, responseModel, showRequested, t }) {
       const rows = []
+
+      if (activeTransport) {
+        const requested = activeTransport.model
+        if (showRequested) {
+          rows.push({ key: 'requestedModel', label: t('diagRequestedModel'), value: requested })
+        }
+        let value = t('diagModelMissing')
+        let sub
+        if (responseModel) {
+          const { first, last, status } = responseModel
+          value = last
+          if (status === 'changed') {
+            const label = id => id === requested ? t('diagRequestedModel') : id
+            if (first !== last) value = `${label(first)} → ${label(last)}`
+            else if (last === requested) value = t('diagModelRestored')
+          } else if (status === 'match') {
+            if (last === requested) value = t('diagModelMatch')
+            else sub = t('diagModelMatch')
+          } else if (status === 'unknown') {
+            sub = t('diagModelUnknown')
+          }
+        }
+        rows.push({ key: 'responseModel', label: t('diagResponseModel'), value, sub })
+      }
 
       if (routeCfg.localizePrompt) {
         let value
@@ -1615,94 +1509,7 @@ button.dsh-gn-dock-pill:focus-visible {
       }
     }
 
-    // Session-level XHigh toggle state synced via SSE + POST without touching native modelSelection.
-    function xhighHooks(ctx) {
-      const sessions = new Map()
-      function resolveURL() {
-        const url = new URL('./api/dsh-gemini-native/xhigh', document.baseURI)
-        if (url.origin !== window.location.origin) return null
-        return url
-      }
-      function publish(entry, enabled) {
-        const next = enabled === true
-        if (entry.value === next) return
-        entry.value = next
-        for (const changed of entry.listeners) changed()
-      }
-      function connect(sessionId, entry) {
-        try {
-          const url = resolveURL()
-          if (!url) return
-          url.searchParams.set('sessionId', sessionId)
-          const source = new EventSource(url.href)
-          entry.source = source
-          source.onmessage = ({ data }) => {
-            try {
-              const parsed = JSON.parse(data)
-              if (typeof parsed?.enabled === 'boolean') publish(entry, parsed.enabled)
-            } catch { /* A bad xhigh frame must not affect chat. */ }
-          }
-          source.onerror = () => { /* EventSource reconnects automatically and Host pushes current state. */ }
-        } catch { /* Chat remains available without the xhigh route. */ }
-      }
-      function close(entry) {
-        if (!entry.source) return
-        entry.source.onmessage = entry.source.onerror = null
-        entry.source.close()
-        entry.source = null
-      }
-      ctx.effect(() => () => {
-        for (const entry of sessions.values()) close(entry)
-        sessions.clear()
-      })
-      function useXHigh(sessionId) {
-        const get = React.useCallback(() => (
-          sessionId ? (sessions.get(sessionId)?.value === true) : false
-        ), [sessionId])
-        const subscribe = React.useCallback(listener => {
-          if (!sessionId) return () => {}
-          let entry = sessions.get(sessionId)
-          if (!entry) {
-            entry = { listeners: new Set(), value: false, source: null }
-            sessions.set(sessionId, entry)
-            connect(sessionId, entry)
-          }
-          entry.listeners.add(listener)
-          return () => {
-            entry.listeners.delete(listener)
-            if (entry.listeners.size === 0) {
-              close(entry)
-              if (sessions.get(sessionId) === entry) sessions.delete(sessionId)
-            }
-          }
-        }, [sessionId])
-        return React.useSyncExternalStore(subscribe, get)
-      }
-      async function setXHigh(sessionId, enabled) {
-        if (!sessionId) return false
-        try {
-          const url = resolveURL()
-          if (!url) return false
-          const response = await fetch(url.href, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId, enabled: enabled === true }),
-          })
-          if (!response?.ok) return false
-          const payload = await response.json()
-          if (typeof payload?.enabled !== 'boolean') return false
-          const entry = sessions.get(sessionId)
-          if (entry) publish(entry, payload.enabled)
-          return true
-        } catch {
-          return false
-        }
-      }
-      return { useXHigh, setXHigh }
-    }
-
     const emptyModelStore = { subscribe: () => () => {}, getSnapshot: () => undefined }
-    const emptyHook = () => undefined
 
     return {
       inject: ['slots', 'locale', 'configForms'],
@@ -1712,7 +1519,6 @@ button.dsh-gn-dock-pill:focus-visible {
         const getSnapshot = config.getSnapshot.bind(config)
         const useSearchActivity = searchActivityHooks(ctx)
         const useStatusTelemetry = statusTelemetryHooks(ctx)
-        const { useXHigh, setXHigh } = xhighHooks(ctx)
         const modelsForm = ctx.configForms.get('llm-pi-ai')
         const subscribeModels = modelsForm.subscribe.bind(modelsForm)
         const getModels = modelsForm.getSnapshot.bind(modelsForm)
@@ -1761,7 +1567,7 @@ button.dsh-gn-dock-pill:focus-visible {
           const selectedObj = selected && typeof selected === 'object' ? selected : null
           const legacyProvider = typeof selected === 'string' ? selected : undefined
           const provider = selectedObj?.provider ?? legacyProvider ?? modelState?.current?.provider
-          const model = selectedObj?.model ?? modelState?.current?.model
+          const model = selectedObj?.model ?? (modelState?.current?.provider === provider ? modelState?.current?.model : undefined)
           const { busy, error, run } = useFormMutator(config, JSON.stringify([sessionId, provider, model]))
 
           const profile = modelsSnap.status === 'ready' ? modelsSnap.value?.providers?.[provider] : undefined
@@ -1780,8 +1586,10 @@ button.dsh-gn-dock-pill:focus-visible {
           const diag = rawDiag && typeof rawDiag === 'object' && !Array.isArray(rawDiag) ? rawDiag : null
           const localized = telemetry.localizedProvider === provider
           const activePrompt = telemetry.prompt?.provider === provider ? telemetry.prompt : null
-          const activeTransport = telemetry.transport?.provider === provider
-            && (!model || telemetry.transport.model === model) ? telemetry.transport : null
+          const activeTransport = (routeCfg.nativeHistory || routeCfg.googleSearch)
+            && model && telemetry.transport?.provider === provider && telemetry.transport.model === model
+            ? telemetry.transport : null
+          const responseModel = responseModelOf(activeTransport?.responseModel)
 
           const segments = [
             routeCfg.localizePrompt && t(localized ? 'statusLocalized' : 'statusLocalizationOn'),
@@ -1798,8 +1606,10 @@ button.dsh-gn-dock-pill:focus-visible {
           // The Host reports correlation, not causation. Keep using the latest scoped
           // request snapshot: the next request clears this alert without client retries.
           const crossModelHttp400 = activeTransport?.crossModelHttp400 === true
+          const modelWarning = modelWarningOf(responseModel, t)
           const warnings = collectWarnings(activeTransport, t)
-          const hasWarning = crossModelHttp400 || warnings.length > 0
+          const hasWarning = Boolean(modelWarning) || crossModelHttp400 || warnings.length > 0
+          const warningLabel = modelWarning ? `${t('diagWarningBadge')}: ${modelWarning.label}` : t('diagWarningBadge')
 
           const canPortal = open && typeof ReactDOM?.createPortal === 'function' && typeof document !== 'undefined' && Boolean(document.body)
           let dialogPortal = null
@@ -1834,11 +1644,14 @@ button.dsh-gn-dock-pill:focus-visible {
             const configuredModel = profile?.models?.find(entry => entry.id === modelId)
             const providerLabel = group?.name || profile?.displayName || provider
             const modelLabel = catalogModel?.name || configuredModel?.name || modelId
-            const routeLabel = modelLabel ? `${providerLabel} / ${modelLabel}` : providerLabel
+            // Never rely on an ellipsized title when the IDs need comparing.
+            const namedModel = modelLabel !== modelId
+            const showRequested = Boolean(modelWarning) || namedModel
+            const routeLabel = modelLabel && (namedModel || !modelWarning) ? `${providerLabel} / ${modelLabel}` : providerLabel
             const routeId = modelId ? `${provider}/${modelId}` : provider
-            const hasDisplayName = providerLabel !== provider || modelLabel !== modelId
+            const hasDisplayName = providerLabel !== provider || namedModel
             const routeTitle = hasDisplayName ? `${routeLabel}\n${routeId}` : routeId
-            const rows = buildDiagnosticRows({ routeCfg, diag, activePrompt, activeTransport, t })
+            const rows = buildDiagnosticRows({ routeCfg, diag, activePrompt, activeTransport, responseModel, showRequested, t })
             const hasLiveTelemetry = Boolean(activePrompt || activeTransport)
             const hasDurableStats = Boolean(
               diag && (
@@ -1870,6 +1683,7 @@ button.dsh-gn-dock-pill:focus-visible {
                 h('span', { className: 'dsh-gn-diag-route', title: routeTitle }, routeLabel)),
               h('div', { className: 'dsh-gn-diag-rule', 'aria-hidden': 'true' }),
               hasWarning ? h('div', { className: 'dsh-gn-diag-warns' },
+                modelWarning ? h('div', { role: 'status', className: 'dsh-gn-diag-warn' }, modelWarning.message) : null,
                 crossModelHttp400 ? h('div', { className: 'dsh-gn-diag-warn' },
                   h('div', { role: 'alert' }, t(routeCfg.gemini4FamilyReplay ? 'diagWarnCrossModel400' : 'diagWarnCrossModel400Closed')),
                   routeCfg.gemini4FamilyReplay ? (writable ? familyAction(false) : null)
@@ -1902,169 +1716,14 @@ button.dsh-gn-dock-pill:focus-visible {
             className: 'dsh-gn-dock-pill',
             'aria-haspopup': 'dialog',
             'aria-expanded': open,
-            'aria-label': hasWarning ? `${summaryText} (${t('diagWarningBadge')})` : summaryText,
+            'aria-label': hasWarning ? `${summaryText} (${warningLabel})` : summaryText,
             onClick: () => setOpen(prev => !prev),
           },
           h(GeminiMark, { size: 14, strokeWidth: 1.6 }),
           h('span', { className: 'dsh-gn-dock-label' }, ...labelChildren),
-          hasWarning ? h('span', { className: 'dsh-gn-dock-warn-dot', 'aria-hidden': 'true' }) : null),
+          hasWarning ? h('span', { className: 'dsh-gn-dock-warn-dot', 'aria-hidden': 'true' }) : null,
+          modelWarning && !open ? h('span', { className: 'dsh-gn-dock-model-warn', 'aria-hidden': 'true' }, modelWarning.label) : null),
           dialogPortal)
-        }
-
-        function useXHighEligibility({
-          sessionId,
-          useProjection,
-          useSession = emptyHook,
-          useSessions = emptyHook,
-          modelStore = emptyModelStore,
-          modelSelectionAvailable = true,
-        }) {
-          const isSubagent = useSession(snapshot => snapshot?.subagent != null) === true
-          const removed = useSession(snapshot => snapshot?.removed === true) === true
-          const isListedSubagent = useSessions(state => state?.byId?.[sessionId]?.origin === 'subagent') === true
-          const selected = useProjection('modelSelection', selection => selection?.next)
-          const modelState = React.useSyncExternalStore(modelStore.subscribe, modelStore.getSnapshot)
-          const modelsSnap = React.useSyncExternalStore(subscribeModels, getModels)
-
-          const selectedObj = selected && typeof selected === 'object' ? selected : null
-          const legacyProvider = typeof selected === 'string' ? selected : undefined
-          const provider = selectedObj?.provider ?? legacyProvider ?? modelState?.current?.provider
-          const model = selectedObj?.model ?? modelState?.current?.model
-          const profile = modelsSnap.status === 'ready' ? modelsSnap.value?.providers?.[provider] : undefined
-          const isGeminiRoute = Boolean(provider) && (
-            modelsSnap.status === 'ready'
-              ? isGeminiProfile(provider, profile)
-              : provider === 'google'
-          )
-          const eligible = Boolean(sessionId)
-            && modelSelectionAvailable !== false
-            && !isSubagent
-            && !isListedSubagent
-            && isGeminiRoute
-            && supportsXHighModel(model)
-
-          return { eligible, removed }
-        }
-
-        function useXHighController({ sessionId, eligible, removed, onFailure }) {
-          const enabled = useXHigh(eligible ? sessionId : null)
-          const [busy, setBusy] = React.useState(false)
-          const busyRef = React.useRef(false)
-          const activeRef = React.useRef(true)
-          const reqSeqRef = React.useRef(0)
-
-          React.useEffect(() => {
-            activeRef.current = true
-            return () => { activeRef.current = false }
-          }, [])
-
-          React.useEffect(() => {
-            reqSeqRef.current += 1
-            busyRef.current = false
-            setBusy(false)
-          }, [sessionId])
-
-          const setEnabled = React.useCallback(async nextValue => {
-            if (busyRef.current || removed || !sessionId) return false
-            const reqSeq = ++reqSeqRef.current
-            busyRef.current = true
-            setBusy(true)
-            try {
-              const ok = await setXHigh(sessionId, nextValue)
-              if (!ok && activeRef.current && reqSeqRef.current === reqSeq) onFailure?.()
-              return ok
-            } finally {
-              if (reqSeqRef.current === reqSeq) {
-                busyRef.current = false
-                if (activeRef.current) setBusy(false)
-              }
-            }
-          }, [sessionId, removed, onFailure])
-
-          return { enabled, busy, setEnabled }
-        }
-
-        function XHighModelOption({
-          sessionId,
-          locked = false,
-          reportFailure,
-          useProjection,
-          useSession = emptyHook,
-          useSessions = emptyHook,
-          modelStore = emptyModelStore,
-          modelSelectionAvailable = true,
-          t,
-        }) {
-          const { eligible, removed } = useXHighEligibility({
-            sessionId, useProjection, useSession, useSessions, modelStore, modelSelectionAvailable,
-          })
-          const onFailure = React.useCallback(() => {
-            reportFailure?.(t('xhighToggleFailed'))
-          }, [reportFailure, t])
-          const { enabled, busy, setEnabled } = useXHighController({ sessionId, eligible, removed, onFailure })
-
-          if (!eligible) return null
-
-          const label = t('xhighOptionLabel')
-          const tooltip = t('xhighOptionTitle')
-          const disabled = Boolean(locked) || busy || removed
-          return h('div', { className: 'dsh-gn-model-opt-row', title: tooltip },
-            h('span', { className: 'dsh-gn-model-opt-label' }, label),
-            h('button', {
-              type: 'button',
-              role: 'switch',
-              className: 'dsh-gn-model-opt-switch',
-              'aria-checked': enabled,
-              'aria-label': label,
-              'aria-busy': busy || undefined,
-              title: tooltip,
-              disabled,
-              onClick: () => setEnabled(!enabled),
-            }, h('span', { className: 'dsh-gn-model-opt-thumb', 'aria-hidden': 'true' })))
-        }
-
-        function XHighActiveChip({
-          sessionId,
-          useProjection,
-          useSession = emptyHook,
-          useSessions = emptyHook,
-          modelStore = emptyModelStore,
-          modelSelectionAvailable = true,
-          t,
-        }) {
-          const { eligible, removed } = useXHighEligibility({
-            sessionId, useProjection, useSession, useSessions, modelStore, modelSelectionAvailable,
-          })
-          const [failed, setFailed] = React.useState(false)
-          const onFailure = React.useCallback(() => setFailed(true), [])
-          const { enabled, busy, setEnabled } = useXHighController({ sessionId, eligible, removed, onFailure })
-
-          React.useEffect(() => {
-            setFailed(false)
-          }, [sessionId, enabled])
-
-          if (!eligible || !enabled) return null
-
-          const tooltip = t('xhighOnTitle')
-          return h('span', { className: 'dsh-gn-xhigh-wrap' },
-            h('button', {
-              type: 'button',
-              className: 'dsh-gn-xhigh',
-              'aria-busy': busy || undefined,
-              'aria-label': tooltip,
-              title: tooltip,
-              disabled: busy || removed,
-              onMouseDown: event => event.preventDefault(),
-              onClick: () => {
-                setFailed(false)
-                return setEnabled(false)
-              },
-            },
-            h('span', { className: 'dsh-gn-xhigh-glyph', 'aria-hidden': 'true' },
-              h(GeminiMark, { size: 14, strokeWidth: 1.6, className: 'dsh-gn-xhigh-rest-glyph' }),
-              h(CloseCircleFillIcon, { className: 'dsh-gn-xhigh-hover-glyph' })),
-            h('span', null, t('xhighLabel'))),
-            failed ? h('span', { className: 'dsh-gn-xhigh-error', role: 'status' }, t('xhighToggleFailed')) : null)
         }
 
         ctx.effect(() => ctx.locale.register(namespace, { en, zh }))
@@ -2089,28 +1748,15 @@ button.dsh-gn-dock-pill:focus-visible {
         }, TurnSearchCards))
         ctx.inject(['modelDirectories'], scope => {
           const models = scope.modelDirectories
-          const sessions = scope.get?.('sessions') ?? scope.sessions
           const injectModelStore = sessionId => {
             if (!sessionId) return {}
             try { return { modelStore: models.directoryFor(sessionId).store } }
             catch { return {} }
           }
-          const injectXHighContext = sessionId => ({
-            ...injectModelStore(sessionId),
-            modelSelectionAvailable: !sessionId || sessions?.subagentAddress?.(sessionId) === undefined,
-          })
           scope.slots.inject('conversation.composer.dock', () => scope.slots.register({
             name: 'conversation.composer.dock', id: `${pluginId}-notice`, order: 2, locale: namespace,
             inject: injectModelStore,
           }, NativeStatusNotice))
-          scope.slots.inject('conversation.input.model.options', () => scope.slots.register({
-            name: 'conversation.input.model.options', id: `${pluginId}-xhigh`, order: -10, locale: namespace,
-            inject: injectXHighContext,
-          }, XHighModelOption))
-          scope.slots.inject('conversation.input.right', () => scope.slots.register({
-            name: 'conversation.input.right', id: `${pluginId}-xhigh`, order: 100, locale: namespace,
-            inject: injectXHighContext,
-          }, XHighActiveChip))
         })
       },
     }

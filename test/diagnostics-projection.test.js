@@ -76,7 +76,7 @@ function makeNativeMessageEvent({
 test('metadata, reference stability on ignored events, and WeakMap view caching', () => {
   assert.equal(diagnosticsProjectionKey, 'geminiNativeDiagnostics')
   assert.equal(diagnosticsProjection.key, diagnosticsProjectionKey)
-  assert.equal(diagnosticsProjection.stateVersion, 1)
+  assert.equal(diagnosticsProjection.stateVersion, 2)
   assert.equal(diagnosticsProjection.wire.summary, false)
 
   const initial = diagnosticsProjection.init()
@@ -233,6 +233,30 @@ test('system/message recognition, compat append, and surfaceOp replace/compactio
   })
   assert.deepEqual(state.systems, [])
   assert.equal(state.promptLocalizedInLog, null)
+})
+
+test('section deltas keep independent translations and ignore replacement and retirement notices', () => {
+  const zh = '你是由 DeepSeek Harness 驱动的 AI 智能体。'
+  let state = diagnosticsProjection.init()
+  const active = (name, contentIndex = 0) => ({ name, state: 'active', order: 0, contentIndex })
+  const update = (sections, texts, extra = {}, surfaceOp = 'append') => {
+    const source = { kind: 'system-prompt', sections, ...extra }
+    const message = { role: 'system', source, content: texts.map(text => ({ type: 'text', text })) }
+    state = diagnosticsProjection.apply(state, { type: 'system/message', seq: state.systems.length, surfaceOp, data: { message } })
+    assert.doesNotThrow(() => diagnosticsProjection.stateSchema.parse(state))
+    assert.equal(JSON.stringify(state).includes(zh), false)
+    return diagnosticsProjection.wire.view(state).promptLocalizedInLog
+  }
+  assert.equal(update([active('identity')], [zh]), true)
+  assert.equal(update([active('plan')], ['Plan mode on']), true)
+  assert.equal(update([{ ...active('identity', 1), noticeIndex: [0] }], [zh, 'English']), false)
+  assert.equal(update([active('identity')], [zh]), true)
+  assert.equal(update([{ name: 'identity', state: 'retired', noticeIndex: [0] }], [zh]), false)
+  assert.equal(update([active('plan')], ['']), null)
+  assert.equal(update([active('identity', 2)], [zh]), null)
+  assert.equal(update([active('identity')], [zh], { reset: true }), true)
+  assert.equal(update([], [], { reset: true }), null)
+  assert.equal(update([active('identity')], [zh], {}, { op: 'replace', startSeq: 8, endSeq: 8 }), true)
 })
 
 test('assistant/message tracks native continuity, breaks, v2 pi-ai embedded payloads, bytes, and search metrics', () => {
