@@ -652,12 +652,12 @@ test('patchGenerateContentBody aligns compaction requests with native history an
   assert.equal(titleOut.body.toolConfig, undefined)
 })
 
-test('only exact Gemini 4 family IDs participate, including case-insensitive models/ resources', () => {
-  const models = ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'MoDeLs/GEMINI-4-NEON']
+test('only exact Gemini family IDs participate, including case-insensitive models/ resources', () => {
+  const models = ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-helium', 'MoDeLs/GEMINI-4-NEON']
   const rejected = [
     undefined, '', 'gemini-3.1-pro', 'gemini-2.5-pro', 'gemini-4-other', 'gemini-4-neon-preview',
     'gemini-4-argon@custom', 'gemini-4-hydrogen-tts', 'gemini-4-carbon-image',
-    'gemini-4-neon\n', 'models/models/gemini-4-neon', 'tunedModels/gemini-4-hydrogen',
+    'gemini-4-neon\n', 'gemini-helium-preview', 'models/models/gemini-4-neon', 'tunedModels/gemini-4-hydrogen',
   ]
   const raw = textEntry('Earlier model reply', 'signed-reply')
   const body = { contents: [userEntry('Ask'), textEntry(raw.parts[0].text), userEntry('Continue')] }

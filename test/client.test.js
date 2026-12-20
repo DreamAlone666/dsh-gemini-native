@@ -1040,7 +1040,7 @@ test('NativeStatusNotice offers family replay for validated exact-model candidat
     emit({ crossModelCandidateTurns: candidate })
     assert.equal(action(renderNotice(), 'diagFamilyEnable'), undefined)
   }
-  for (const eligible of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'MODELS/GEMINI-4-NEON']) {
+  for (const eligible of ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-helium', 'MODELS/GEMINI-4-NEON']) {
     model = eligible
     emit(candidates)
     assert.ok(action(renderNotice(), 'diagFamilyEnable'), eligible)

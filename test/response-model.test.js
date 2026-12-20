@@ -11,6 +11,8 @@ test('version comparisons distinguish known families from aliases and snapshots'
     [carbon, carbon, 'match'],
     ['models/gemini-4-neon-xhigh', 'gemini-4-neon', 'match'],
     ['google/gemini-4-hydrogen', 'models/gemini-4-hydrogen', 'match'],
+    ['gemini-helium', 'models/gemini-helium', 'match'],
+    ['gemini-helium', 'gemini-4-neon', 'mismatch'],
     [carbon, lite, 'mismatch'],
     ['gemini-4-hydrogen', 'gemini-4-neon', 'mismatch'],
     ['gemini-3.1-flash', lite, 'mismatch'],

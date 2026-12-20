@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
       nativeHistoryTitle: 'Record and replay native parts, including thought signatures and server-side tool data.',
       nativeHistoryPrivacy: 'Native history is on by default and adds response data to the Session log. That data can be shared or exported. Turning off replay does not erase existing data. Disable official Session Log uploads before uninstalling.',
       gemini4FamilyReplay: 'Gemini 4 cross-model replay',
-      gemini4FamilyHelp: 'Requires Native history replay. Tries to keep native history and thought signatures when switching between Carbon, Argon, Neon, and Hydrogen. One provider or gateway may use different upstreams and return HTTP 400. Implicit cache hits are not guaranteed.',
+      gemini4FamilyHelp: 'Requires Native history replay. Tries to keep native history and thought signatures when switching between Carbon, Argon, Neon, Hydrogen, and Helium. One provider or gateway may use different upstreams and return HTTP 400. Implicit cache hits are not guaranteed.',
       experimental: 'Experimental',
       gemini4FamilySummary: 'Gemini 4 cross-model replay · Experimental',
       googleSearch: 'Google Search',
@@ -119,7 +119,7 @@ window.__ModuleLoader__.load({
       nativeHistoryTitle: '录制并回放 Gemini 原生 parts，包括思维签名与服务端工具数据。',
       nativeHistoryPrivacy: '原生回放默认开启，会向会话日志写入额外的响应数据。分享或导出会话时可能包含这些数据。关闭开关不会清除已有记录；卸载前请先关闭 DSH 官方会话日志上传。',
       gemini4FamilyReplay: 'Gemini 4 家族跨模型互通',
-      gemini4FamilyHelp: '需开启原生历史回放。在同一供应商内切换 Carbon、Argon、Neon、Hydrogen 时尝试保留历史与思维签名。同一供应商或网关不一定连接同一上游，可能报 HTTP 400；不保证命中隐式缓存。',
+      gemini4FamilyHelp: '需开启原生历史回放。在同一供应商内切换 Carbon、Argon、Neon、Hydrogen、Helium 时尝试保留历史与思维签名。同一供应商或网关不一定连接同一上游，可能报 HTTP 400；不保证命中隐式缓存。',
       experimental: '实验性',
       gemini4FamilySummary: 'Gemini 4 互通 · 实验性',
       googleSearch: 'Google 原生搜索',
@@ -706,7 +706,9 @@ button.dsh-gn-dock-pill:focus-visible {
     // Google documents returning the previous model's turns and signatures unchanged:
     // https://aistudio.google.com/docs/choosing-a-model.md?generate-content=true#pair-models
     // https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen.md#migrate-from-gemini-4-argon
-    const gemini4FamilyModels = new Set(['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'])
+    const gemini4FamilyModels = new Set([
+      'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-helium',
+    ])
 
     function supportsGemini4FamilyReplay(model) {
       return typeof model === 'string' && gemini4FamilyModels.has(model.toLowerCase().replace(/^models\//u, ''))

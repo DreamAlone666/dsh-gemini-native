@@ -15,7 +15,11 @@ const dshWebSearch = 'web_search'
 // not arbitrary aliases with suffixes or specialized output modalities.
 // https://aistudio.google.com/docs/choosing-a-model.md?generate-content=true#pair-models
 // https://aistudio.google.com/docs/whats-new-gemini-4-hydrogen.md#migrate-from-gemini-4-argon
-const gemini4FamilyModels = new Set(['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'])
+// Gemini Helium is part of the same cross-model family even though its public
+// model ID intentionally omits the `4` generation marker.
+const gemini4FamilyModels = new Set([
+  'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-helium',
+])
 
 export function isGemini4FamilyModel(model) {
   return typeof model === 'string' && gemini4FamilyModels.has(model.toLowerCase().replace(/^models\//u, ''))

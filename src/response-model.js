@@ -6,7 +6,7 @@ function modelKey(value) {
 }
 
 function family(key) {
-  return /^(\d+(?:\.\d+)?-(?:carbon|hydrogen|neon|argon|flash-lite|flash(?!-lite)|pro))(?:-|$)/u.exec(key)?.[1]
+  return /^(?:(\d+(?:\.\d+)?-(?:carbon|hydrogen|neon|argon|flash-lite|flash(?!-lite)|pro)|helium))(?:-|$)/u.exec(key)?.[1]
 }
 
 function compare(requested, reported) {
