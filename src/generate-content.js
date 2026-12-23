@@ -491,7 +491,7 @@ function indexNativeAssistants({ provider, model, messages, purpose }, route) {
   const assistants = []
   const byPrefix = new Map()
   let hasNativeCandidate = false
-  for (const message of messages) {
+  for (const [messageIndex, message] of messages.entries()) {
     if (message?.role !== 'assistant' || !Array.isArray(message.content) || !message.content.every(isObject)) continue
     const { provider: sourceProvider, model: sourceModel, replayState } = message.source ?? {}
     const metadata = extractNativeData(replayState)
@@ -510,7 +510,7 @@ function indexNativeAssistants({ provider, model, messages, purpose }, route) {
     }
     // Ineligible steps still occupy positions. Filtering them out here could
     // attach a native record to a cross-provider or unrecorded lookalike.
-    assistants.push({ message, replayable, sameModel, crossModelCandidate })
+    assistants.push({ message, messageIndex, replayable, sameModel, crossModelCandidate })
     hasNativeCandidate ||= replayable || crossModelCandidate
   }
   if (!hasNativeCandidate) return
@@ -524,10 +524,13 @@ function indexNativeAssistants({ provider, model, messages, purpose }, route) {
 // allowed for alignment only; nativeHistory still checks the durable content.
 // https://github.com/earendil-works/pi/blob/main/packages/ai/src/api/google-shared.ts
 // https://github.com/earendil-works/pi/blob/main/packages/ai/src/api/transform-messages.ts
+// Match pi-ai's sanitizeSurrogates (remove, not replace, lone surrogates).
+const sanitizeSurrogates = text =>
+  text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu, '')
+
 function shapeText(text) {
   if (typeof text !== 'string') return
-  // Match pi-ai's sanitizeSurrogates (remove, not replace, lone surrogates).
-  const normalized = text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu, '')
+  const normalized = sanitizeSurrogates(text)
   if (normalized.trim()) return normalized
 }
 
@@ -663,7 +666,161 @@ function preservesWireSignatures(wireParts, native) {
   return true
 }
 
-function alignFunctionResponses(entry, native, wireCalls) {
+const nonVisionToolImagePlaceholder = '(tool image omitted: model does not support images)'
+
+function expectedToolResults(messages, assistantIndex, native, byId) {
+  if (!Array.isArray(messages) || !Number.isSafeInteger(assistantIndex)) return
+  const expected = []
+  const seen = new Set()
+  let cursor = assistantIndex + 1
+  while (cursor < messages.length && messages[cursor]?.role === 'tool') {
+    const message = messages[cursor++]
+    if (!isObject(message) || !Array.isArray(message.content) || typeof message.toolCallId !== 'string') return
+    const index = byId.get(message.toolCallId)
+    if (index === undefined || seen.has(index)) return
+    seen.add(index)
+    expected.push({ index, name: native.local[index].name, isError: message.isError === true, content: message.content })
+  }
+  // Without any recorded tool messages we cannot distinguish real results from
+  // synthetic placeholders produced by pi-ai.
+  if (!seen.size) return
+  if (seen.size < native.local.length) {
+    // Bail if a later tool message for this batch was split by an intervening turn.
+    for (let i = cursor; i < messages.length; i++) {
+      const message = messages[i]
+      if (message?.role === 'assistant') break
+      if (message?.role === 'tool' && typeof message.toolCallId === 'string' && byId.has(message.toolCallId)) return
+    }
+    // Mirror pi-ai's transformMessages: orphaned calls receive synthetic error
+    // results appended at the end in tool-call emission order.
+    for (let index = 0; index < native.local.length; index++) {
+      if (!seen.has(index)) {
+        expected.push({ index, name: native.local[index].name, isError: true, content: [{ type: 'text', text: 'No result provided' }] })
+      }
+    }
+  }
+  return expected.length === native.local.length ? expected : undefined
+}
+
+function attachmentIdentity(attachment) {
+  if (!isObject(attachment) || typeof attachment.attachmentId !== 'string') return
+  return typeof attachment.name === 'string'
+    ? `${JSON.stringify(attachment.name)} (${attachment.attachmentId})`
+    : attachment.attachmentId
+}
+
+function matchImageSegment(wireText, cursor, attachment) {
+  const identity = attachmentIdentity(attachment)
+  if (identity === undefined) return
+  const lineEnd = wireText.indexOf('\n', cursor)
+  const end = lineEnd === -1 ? wireText.length : lineEnd
+  const line = wireText.slice(cursor, end)
+  if (line.startsWith(`Image ${identity}; request preview `)
+    && (line.endsWith(' It may be resized or re-encoded; source dimensions, format, and byte size may differ.')
+      || line.includes(' Normalized copy (read-only; may be resized or re-encoded): '))) {
+    return { end, inline: 1, placeholder: false }
+  }
+  if (line.startsWith(`[image omitted to fit request image limits; ${identity}.`) && line.endsWith(']')) {
+    return { end, inline: 0, placeholder: false }
+  }
+  if (line === nonVisionToolImagePlaceholder) {
+    return { end, inline: 0, placeholder: true }
+  }
+}
+
+function matchesExpectedToolResponse(response, expected) {
+  if (response.name !== expected.name || !isObject(response.response)) return false
+  const key = expected.isError ? 'error' : 'output'
+  const other = expected.isError ? 'output' : 'error'
+  if (!Object.hasOwn(response.response, key) || Object.hasOwn(response.response, other)
+    || typeof response.response[key] !== 'string') return false
+  const wireText = response.response[key]
+  const hasImages = expected.content.some(block => block?.type === 'image')
+  if (!hasImages) {
+    if (response.parts !== undefined) return false
+    const textParts = expected.content.flatMap(block => block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0 ? [block.text] : [])
+    const joined = textParts.length > 0 ? textParts.join('\n') : '(no output)'
+    return wireText === (joined.trim().length > 0 ? sanitizeSurrogates(joined) : '')
+  }
+  const inlineParts = response.parts === undefined ? [] : response.parts
+  if (!Array.isArray(inlineParts) || !inlineParts.every(part => isObject(part?.inlineData))) return false
+  let cursor = 0
+  let segmentIndex = 0
+  let inlineCount = 0
+  let previousWasPlaceholder = false
+  for (const block of expected.content) {
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text.length > 0) {
+      const text = sanitizeSurrogates(block.text)
+      if (segmentIndex > 0) {
+        if (wireText[cursor] !== '\n') return false
+        cursor++
+      }
+      if (!wireText.startsWith(text, cursor)) return false
+      cursor += text.length
+      segmentIndex++
+      previousWasPlaceholder = text === nonVisionToolImagePlaceholder
+    } else if (block?.type === 'image') {
+      if (previousWasPlaceholder) {
+        const atSep = segmentIndex > 0 ? cursor + 1 : cursor
+        const lineEnd = wireText.indexOf('\n', atSep)
+        const nextLine = wireText.slice(atSep, lineEnd === -1 ? wireText.length : lineEnd)
+        // transformMessages collapses consecutive non-vision image placeholders into one.
+        if (nextLine !== nonVisionToolImagePlaceholder && !nextLine.startsWith('Image ') && !nextLine.startsWith('[image omitted')) {
+          continue
+        }
+      }
+      if (segmentIndex > 0) {
+        if (wireText[cursor] !== '\n') return false
+        cursor++
+      }
+      const match = matchImageSegment(wireText, cursor, block.attachment)
+      if (!match) return false
+      cursor = match.end
+      inlineCount += match.inline
+      segmentIndex++
+      previousWasPlaceholder = match.placeholder
+    }
+  }
+  return cursor === wireText.length && inlineCount === inlineParts.length
+}
+
+// When pi-ai strips tool-call IDs (e.g. models without a numeric Gemini version
+// such as gemini-helium), parallel same-name responses are positional on the wire.
+// Reattach provider IDs only when DSH's own tool messages verify the exact
+// sequence, names, error flags, and contents.
+function bindIdlessToolResponses(entry, native, wireCalls, messages, assistantIndex, byId) {
+  if (!wireCalls.every(call => call.id === undefined)) return
+  const expected = expectedToolResults(messages, assistantIndex, native, byId)
+  if (!expected) return
+  let changed = false
+  let responseIndex = 0
+  const lastIdlessByName = new Map()
+  const parts = []
+  for (const part of entry.parts) {
+    const response = part?.functionResponse
+    if (response === undefined) {
+      parts.push(part)
+      continue
+    }
+    if (!isObject(response) || response.id !== undefined || responseIndex >= expected.length) return
+    const target = expected[responseIndex++]
+    if (!matchesExpectedToolResponse(response, target)) return
+    const i = target.index
+    const id = native.ids[i]
+    if (id === undefined) {
+      const previous = lastIdlessByName.get(response.name)
+      if (previous !== undefined && i < previous) return
+      lastIdlessByName.set(response.name, i)
+      parts.push(part)
+    } else {
+      changed = true
+      parts.push({ ...part, functionResponse: { ...response, id } })
+    }
+  }
+  if (responseIndex === expected.length) return { entry: changed ? { ...entry, parts } : entry }
+}
+
+function alignFunctionResponses(entry, native, wireCalls, messages, assistantIndex) {
   // No rebinding is needed if IDs are unchanged. This also covers Gemini 2.5
   // results split across an image Content and multiple functionResponse entries.
   // https://github.com/earendil-works/pi/blob/main/packages/ai/src/api/google-shared.ts
@@ -699,7 +856,9 @@ function alignFunctionResponses(entry, native, wireCalls) {
       // pi-ai can append synthetic results, so order alone cannot pair two
       // same-name calls if reattaching a provider ID would change the binding.
       // https://github.com/earendil-works/pi/blob/main/packages/ai/src/api/transform-messages.ts
-      if (available.length > 1 && available.some(index => native.ids[index] !== undefined)) return
+      if (available.length > 1 && available.some(index => native.ids[index] !== undefined)) {
+        return bindIdlessToolResponses(entry, native, wireCalls, messages, assistantIndex, byId)
+      }
       i = available[0]
     } else {
       i = byId.get(response.id)
@@ -790,7 +949,7 @@ export function patchGenerateContentBody(body, request, route) {
           ? nativeHistory(assistant.message, allowCirculation) : undefined
         if (native && preservesWireSignatures(entry.parts, native)) {
           const next = body.contents[i + 1]
-          const response = alignFunctionResponses(next, native, wire.wireCalls)
+          const response = alignFunctionResponses(next, native, wire.wireCalls, request.messages, assistant.messageIndex)
           if (response) {
             if (assistant.crossModelCandidate) crossModelCandidates.add(matched)
             if (assistant.replayable) {

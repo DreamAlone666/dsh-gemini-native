@@ -607,6 +607,94 @@ test('ID-less parallel results can be split by an image but cannot be guessed fo
   assert.deepEqual(replay.body.contents, [{ ...modelTurn, parts: nativeWithoutIds }, ...separated.slice(1)])
 })
 
+test('ID-less parallel same-name results rebind native IDs when verified against request tool messages', () => {
+  const heliumModel = 'gemini-helium'
+  const a = { functionCall: { name: 'read_mock', args: { path: 'a.txt' } } }
+  const b = { functionCall: { name: 'read_mock', args: { path: 'b.txt' } } }
+  const nativeParts = [
+    { functionCall: { ...a.functionCall, id: 'native-a' }, thoughtSignature: 'sig-a' },
+    { functionCall: { ...b.functionCall, id: 'native-b' } },
+  ]
+  const ids = ['local-a', 'local-b']
+  const localBlocks = [a, b].map(({ functionCall: { name, args } }, i) => ({
+    type: 'tool-call', id: ids[i], name, arguments: JSON.stringify(args),
+  }))
+  const assistant = {
+    ...message(makeReplayState(route, heliumModel, [[selected(nativeParts)]], ids, 'complete', prefix, localBlocks), localBlocks),
+    source: { kind: 'model', provider: 'gemini', model: heliumModel, replayState: makeReplayState(route, heliumModel, [[selected(nativeParts)]], ids, 'complete', prefix, localBlocks) },
+  }
+  const toolMsg = (id, text, isError = false) => ({
+    role: 'tool', toolCallId: id, content: text === undefined ? [] : [{ type: 'text', text }], isError,
+  })
+  const reqFor = messages => ({ provider: 'gemini', model: heliumModel, messages: [assistant, ...messages] })
+  const wireModel = { role: 'model', parts: [{ ...a, thoughtSignature: 'sig-a' }, b] }
+  const wireResult = response => ({ functionResponse: { name: 'read_mock', response } })
+
+  // 1. Standard order (matches gemini-helium parallel reads/edits in standard mode).
+  const inOrder = [wireModel, userEntry(wireResult({ output: 'Result A' }), wireResult({ output: 'Result B' }))]
+  const okInOrder = patchGenerateContentBody({ contents: inOrder }, reqFor([toolMsg('local-a', 'Result A'), toolMsg('local-b', 'Result B')]), route)
+  assert.equal(okInOrder.replayedModelTurns, 1)
+  assert.equal(okInOrder.sameModelReplayedTurns, 1)
+  assert.deepEqual(okInOrder.body.contents, [
+    { role: 'model', parts: nativeParts },
+    userEntry(
+      { functionResponse: { id: 'native-a', name: 'read_mock', response: { output: 'Result A' } } },
+      { functionResponse: { id: 'native-b', name: 'read_mock', response: { output: 'Result B' } } },
+    ),
+  ])
+
+  // 2. Reversed tool result order binds each native ID to the matching call.
+  const reversed = [wireModel, userEntry(wireResult({ output: 'Result B' }), wireResult({ output: 'Result A' }))]
+  const okReversed = patchGenerateContentBody({ contents: reversed }, reqFor([toolMsg('local-b', 'Result B'), toolMsg('local-a', 'Result A')]), route)
+  assert.equal(okReversed.replayedModelTurns, 1)
+  assert.deepEqual(okReversed.body.contents[1], userEntry(
+    { functionResponse: { id: 'native-b', name: 'read_mock', response: { output: 'Result B' } } },
+    { functionResponse: { id: 'native-a', name: 'read_mock', response: { output: 'Result A' } } },
+  ))
+
+  // 3. Orphaned call gets synthetic trailing error result matching pi-ai's transformMessages.
+  const withSynthetic = [wireModel, userEntry(wireResult({ output: 'Result B' }), wireResult({ error: 'No result provided' }))]
+  const okSynthetic = patchGenerateContentBody({ contents: withSynthetic }, reqFor([toolMsg('local-b', 'Result B'), { role: 'user', content: [{ type: 'text', text: 'stop' }] }]), route)
+  assert.equal(okSynthetic.replayedModelTurns, 1)
+  assert.deepEqual(okSynthetic.body.contents[1], userEntry(
+    { functionResponse: { id: 'native-b', name: 'read_mock', response: { output: 'Result B' } } },
+    { functionResponse: { id: 'native-a', name: 'read_mock', response: { error: 'No result provided' } } },
+  ))
+
+  // 4. Empty tool output matches dsh-llm-pi-ai's (no output) placeholder.
+  const withEmpty = [wireModel, userEntry(wireResult({ output: '(no output)' }), wireResult({ output: 'Result B' }))]
+  const okEmpty = patchGenerateContentBody({ contents: withEmpty }, reqFor([toolMsg('local-a'), toolMsg('local-b', 'Result B')]), route)
+  assert.equal(okEmpty.replayedModelTurns, 1)
+  assert.equal(okEmpty.body.contents[1].parts[0].functionResponse.id, 'native-a')
+
+  // 5. Image tool results verify attachment identity and inlineData part count (both retained and offloaded).
+  const imgAttA = { attachmentId: 'sha256:aaa', name: 'a.png', mediaType: 'image/png', bytes: 10, width: 10, height: 10 }
+  const imgAttB = { attachmentId: 'sha256:bbb', mediaType: 'image/png', bytes: 20, width: 20, height: 20 }
+  const imgToolA = { role: 'tool', toolCallId: 'local-a', content: [{ type: 'text', text: 'Image A' }, { type: 'image', attachment: imgAttA }] }
+  const imgToolB = { role: 'tool', toolCallId: 'local-b', content: [{ type: 'text', text: 'Image B' }, { type: 'image', attachment: imgAttB }] }
+  const imgWire = [wireModel, userEntry(
+    { functionResponse: { name: 'read_mock', response: { output: 'Image A\nImage "a.png" (sha256:aaa); request preview 10x10px. It may be resized or re-encoded; source dimensions, format, and byte size may differ.' }, parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] } },
+    { functionResponse: { name: 'read_mock', response: { output: 'Image B\n[image omitted to fit request image limits; sha256:bbb. No local normalized image path is available; ask the user to attach it again if needed.]' } } },
+  )]
+  const okImg = patchGenerateContentBody({ contents: imgWire }, reqFor([imgToolA, imgToolB]), route)
+  assert.equal(okImg.replayedModelTurns, 1)
+  assert.deepEqual(okImg.body.contents[1].parts.map(p => p.functionResponse.id), ['native-a', 'native-b'])
+
+  // 6. Fail closed on swapped content, wrong error key, duplicate toolCallId, split batch, or unexpected inlineData.
+  for (const [wire, msgs] of [
+    [reversed, [toolMsg('local-a', 'Result A'), toolMsg('local-b', 'Result B')]],
+    [inOrder, [toolMsg('local-a', 'Result A', true), toolMsg('local-b', 'Result B')]],
+    [inOrder, [toolMsg('local-a', 'Result A'), toolMsg('local-a', 'Result B')]],
+    [inOrder, [toolMsg('local-a', 'Result A'), { role: 'user', content: [{ type: 'text', text: 'mid' }] }, toolMsg('local-b', 'Result B')]],
+    [[wireModel, userEntry({ functionResponse: { name: 'read_mock', response: { output: 'Result A' }, parts: [{ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }] } }, wireResult({ output: 'Result B' }))], [toolMsg('local-a', 'Result A'), toolMsg('local-b', 'Result B')]],
+    [imgWire, [imgToolB, imgToolA]],
+  ]) {
+    const unchanged = patchGenerateContentBody({ contents: wire }, reqFor(msgs), route)
+    assert.equal(unchanged.replayedModelTurns, 0)
+    assert.strictEqual(unchanged.body.contents, wire)
+  }
+})
+
 test('patchGenerateContentBody aligns compaction requests with native history and rejects other auxiliary purposes', () => {
   const embedded = attachNativeReplay(
     { response: { kind: 'pi-ai', version: 2, api: 'google-generative-ai', provider: 'gemini', model, stopReason: 'toolUse' }, blocks: [] },
